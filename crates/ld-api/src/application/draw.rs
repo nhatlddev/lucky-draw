@@ -1,13 +1,14 @@
 //! Draw orchestration service bridging `ld-core`, `ld-store`, and `LiveHub`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ld_core::{
     build_prefix_sums, calculate_seniority_years, compute_pool_hash, export_participants_xlsx,
     export_winners_xlsx, find_winner_participant_index, generate_auto_client_seed, generate_mc_pin,
-    generate_server_seed, normalize_to_yyyy_mm_dd, parse_employee_excel, round_percent,
-    select_winning_ticket, sha256_hex, shuffle_ticket_numbers, simulate_draws,
+    generate_server_seed, generate_uuid_v4, normalize_to_yyyy_mm_dd, parse_employee_excel,
+    round_percent, select_winning_ticket, sha256_hex, shuffle_ticket_numbers, simulate_draws,
     ExportParticipantRow, ExportRoundRow, PoolHashEntry, RoundStatus, SimulationResult,
     TierSummary, VerifyResult, VerifyRoundResult, DEFAULT_MAX_TICKETS,
     DEFAULT_MIN_MONTHS_ELIGIBLE, DEFAULT_SIMULATION_ITERATIONS, DEFAULT_YEARS_PER_BONUS,
@@ -19,13 +20,25 @@ use ld_store::{
     UpdateDrawSession,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
 
 use crate::application::live::{LiveEvent, LiveHub};
 use crate::error::ApiError;
 
+const LOOKUP_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct LookupCacheEntry {
+    session: PublicSessionDto,
+    remaining_participants: u32,
+    remaining_tickets: u32,
+    by_code: HashMap<String, ParticipantRecord>,
+    cached_at: Instant,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PublicSessionDto {
     pub id: i64,
+    pub public_id: String,
     pub name: String,
     pub branch_id: i64,
     pub branch_name: String,
@@ -47,6 +60,7 @@ impl From<DrawSessionRecord> for PublicSessionDto {
     fn from(s: DrawSessionRecord) -> Self {
         Self {
             id: s.id,
+            public_id: s.public_id,
             name: s.name,
             branch_id: s.branch_id,
             branch_name: s.branch_name,
@@ -183,15 +197,107 @@ pub struct SessionFormInput {
 pub struct DrawService {
     store: Arc<Store>,
     hub: Arc<LiveHub>,
+    lookup_cache: RwLock<HashMap<i64, Arc<LookupCacheEntry>>>,
+    public_id_index: RwLock<HashMap<String, i64>>,
 }
 
 impl DrawService {
     pub fn new(store: Arc<Store>, hub: Arc<LiveHub>) -> Self {
-        Self { store, hub }
+        Self {
+            store,
+            hub,
+            lookup_cache: RwLock::new(HashMap::new()),
+            public_id_index: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub async fn resolve_session_id(&self, session_ref: &str) -> Result<i64, ApiError> {
+        let trimmed = session_ref.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::bad_request(
+                "INVALID_SESSION",
+                "Session identifier is required.",
+            ));
+        }
+
+        let key = trimmed.to_ascii_lowercase();
+        if let Some(&id) = self.public_id_index.read().await.get(&key) {
+            return Ok(id);
+        }
+
+        if let Ok(session) = self.store.get_session_by_public_id(trimmed).await {
+            self.public_id_index
+                .write()
+                .await
+                .insert(session.public_id.to_ascii_lowercase(), session.id);
+            return Ok(session.id);
+        }
+
+        if let Ok(id) = trimmed.parse::<i64>() {
+            if let Ok(session) = self.store.get_session(id).await {
+                if !session.public_id.is_empty() {
+                    self.public_id_index
+                        .write()
+                        .await
+                        .insert(session.public_id.to_ascii_lowercase(), session.id);
+                }
+
+                return Ok(session.id);
+            }
+        }
+
+        Err(ApiError::not_found("NOT_FOUND", "Session not found."))
+    }
+
+    async fn invalidate_lookup_cache(&self, session_id: i64) {
+        self.lookup_cache.write().await.remove(&session_id);
+    }
+
+    async fn get_or_load_lookup_snapshot(&self, session_id: i64) -> Result<Arc<LookupCacheEntry>, ApiError> {
+        {
+            let guard = self.lookup_cache.read().await;
+            if let Some(entry) = guard.get(&session_id) {
+                if entry.cached_at.elapsed() < LOOKUP_CACHE_TTL {
+                    return Ok(Arc::clone(entry));
+                }
+            }
+        }
+
+        let session = self.store.get_session(session_id).await?;
+        let participants = self.store.list_participants(session_id).await?;
+        let mut remaining_participants = 0u32;
+        let mut remaining_tickets = 0u32;
+        let mut by_code = HashMap::with_capacity(participants.len());
+        for p in participants {
+            if is_in_active_pool(&p, session.exclude_maternity_remote) {
+                remaining_participants += 1;
+                remaining_tickets += p.ticket_count;
+            }
+
+            by_code.insert(p.employee_code.trim().to_ascii_lowercase(), p);
+        }
+
+        let entry = Arc::new(LookupCacheEntry {
+            session: PublicSessionDto::from(session),
+            remaining_participants,
+            remaining_tickets,
+            by_code,
+            cached_at: Instant::now(),
+        });
+        self.lookup_cache.write().await.insert(session_id, Arc::clone(&entry));
+        Ok(entry)
+    }
+
+    pub async fn get_public_session(&self, session_id: i64) -> Result<PublicSessionDto, ApiError> {
+        Ok(self.get_or_load_lookup_snapshot(session_id).await?.session.clone())
     }
 
     pub async fn list_branches(&self) -> Result<Vec<BranchRecord>, ApiError> {
         Ok(self.store.list_branches().await?)
+    }
+
+    pub async fn get_branch(&self, branch_id: i64) -> Result<BranchRecord, ApiError> {
+        Ok(self.store.get_branch(branch_id).await?)
     }
 
     pub async fn create_branch(&self, name: &str) -> Result<BranchRecord, ApiError> {
@@ -259,10 +365,12 @@ impl DrawService {
             None
         };
 
+        let public_id = generate_uuid_v4();
         let pin = generate_mc_pin();
         let created = self
             .store
             .create_session(&NewDrawSession {
+                public_id: &public_id,
                 name,
                 branch_name,
                 cutoff_date: &cutoff_date,
@@ -272,6 +380,10 @@ impl DrawService {
                 mc_pin: &pin,
             })
             .await?;
+        self.public_id_index
+            .write()
+            .await
+            .insert(created.public_id.to_ascii_lowercase(), created.id);
 
         if let Some((excel_name, src_participants)) = source_payload {
             let mut inserts = Vec::with_capacity(src_participants.len());
@@ -319,7 +431,7 @@ impl DrawService {
         let max_tickets = input.max_tickets_per_person.filter(|&v| v != 0).or(existing.max_tickets_per_person);
         let min_months = input.min_months_eligible.unwrap_or(existing.min_months_eligible);
 
-        Ok(self
+        let updated = self
             .store
             .update_session(
                 session_id,
@@ -332,15 +444,32 @@ impl DrawService {
                     min_months_eligible: min_months,
                 },
             )
-            .await?)
+            .await?;
+        self.invalidate_lookup_cache(session_id).await;
+        Ok(updated)
     }
 
     pub async fn delete_session(&self, session_id: i64) -> Result<(), ApiError> {
-        Ok(self.store.delete_session(session_id).await?)
+        self.store.delete_session(session_id).await?;
+        self.invalidate_lookup_cache(session_id).await;
+        self.public_id_index
+            .write()
+            .await
+            .retain(|_, v| *v != session_id);
+        Ok(())
     }
 
     pub async fn rotate_mc_pin(&self, session_id: i64) -> Result<DrawSessionRecord, ApiError> {
-        Ok(self.store.rotate_mc_pin(session_id, &generate_mc_pin()).await?)
+        let updated = self.store.rotate_mc_pin(session_id, &generate_mc_pin()).await?;
+        self.hub.publish(LiveEvent {
+            action: "MC_PIN_ROTATED".to_string(),
+            session_id,
+            round_no: None,
+            remaining_participants: 0,
+            remaining_tickets: 0,
+            payload: serde_json::json!({ "rotated": true }),
+        });
+        Ok(updated)
     }
 
     pub async fn import_excel(
@@ -399,6 +528,7 @@ impl DrawService {
                 &inserts,
             )
             .await?;
+        self.invalidate_lookup_cache(session_id).await;
         Ok(ExcelImportResultDto {
             session: updated,
             imported_rows,
@@ -476,10 +606,12 @@ impl DrawService {
         let years = target.seniority_years;
         let tickets = target.ticket_count;
         let status = if eligible && tickets > 0 { "ELIGIBLE" } else { "EXCLUDED" };
-        Ok(self
+        let updated = self
             .store
             .set_participant_eligibility(session_id, participant_id, eligible, years, tickets, status)
-            .await?)
+            .await?;
+        self.invalidate_lookup_cache(session_id).await;
+        Ok(updated)
     }
 
     pub async fn lock_session(&self, session_id: i64, actor: &str) -> Result<DrawSessionRecord, ApiError> {
@@ -570,6 +702,7 @@ impl DrawService {
                 "exclude_maternity_remote": locked.exclude_maternity_remote,
             }),
         });
+        self.invalidate_lookup_cache(session_id).await;
         Ok(locked)
     }
 
@@ -593,6 +726,7 @@ impl DrawService {
         }
 
         let updated = self.store.set_exclude_maternity_remote(session_id, exclude).await?;
+        self.invalidate_lookup_cache(session_id).await;
         let active = self.list_active_participants(session_id, updated.exclude_maternity_remote).await?;
         let rem_t: u32 = active.iter().map(|p| p.ticket_count).sum();
         self.hub.publish(LiveEvent {
@@ -634,6 +768,7 @@ impl DrawService {
         }
 
         let finished = self.store.set_session_status(session_id, "FINISHED").await?;
+        self.invalidate_lookup_cache(session_id).await;
         let (rem_p, rem_t) = self.store.remaining_counts(session_id).await?;
         self.hub.publish(LiveEvent {
             action: "SESSION_STATUS_CHANGED".to_string(),
@@ -812,6 +947,7 @@ impl DrawService {
 
         let after_p = (remaining.len() as u32).saturating_sub(1);
         let after_t = (total_remaining_tickets as u32).saturating_sub(winner.ticket_count);
+        self.invalidate_lookup_cache(session_id).await;
         let dto = RoundDto::from_record(completed, true);
         self.hub.publish(LiveEvent {
             action: "ROUND_WON".to_string(),
@@ -847,8 +983,20 @@ impl DrawService {
             ));
         }
 
+        if let Some(ref code) = round.winner_employee_code {
+            if let Some(p) = self.store.find_participant_by_code(session_id, code).await? {
+                if p.is_business_trip {
+                    return Err(ApiError::bad_request(
+                        "BUSINESS_TRIP_CANNOT_VOID",
+                        "Cannot void a business-trip winner for absence.",
+                    ));
+                }
+            }
+        }
+
         let void_reason = reason.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Absent");
         let voided = self.store.void_absent_round(session_id, round_no, void_reason).await?;
+        self.invalidate_lookup_cache(session_id).await;
         let active = self.list_active_participants(session_id, session.exclude_maternity_remote).await?;
         let rem_p = active.len() as u32;
         let rem_t: u32 = active.iter().map(|p| p.ticket_count).sum();
@@ -1055,23 +1203,24 @@ impl DrawService {
     }
 
     pub async fn lookup_employee(&self, session_id: i64, employee_code: &str) -> Result<LookupResultDto, ApiError> {
-        let session = self.store.get_session(session_id).await?;
-        let active = self.list_active_participants(session_id, session.exclude_maternity_remote).await?;
-        let rem_p = active.len() as u32;
-        let rem_t: u32 = active.iter().map(|p| p.ticket_count).sum();
-        let participant = self.store.find_participant_by_code(session_id, employee_code).await?;
+        let snapshot = self.get_or_load_lookup_snapshot(session_id).await?;
+        let key = employee_code.trim().to_ascii_lowercase();
+        let participant = snapshot.by_code.get(&key).cloned();
         let probability = match &participant {
-            Some(p) if is_in_active_pool(p, session.exclude_maternity_remote) && rem_t > 0 => {
-                round_percent(f64::from(p.ticket_count) * 100.0 / f64::from(rem_t))
+            Some(p)
+                if is_in_active_pool(p, snapshot.session.exclude_maternity_remote)
+                    && snapshot.remaining_tickets > 0 =>
+            {
+                round_percent(f64::from(p.ticket_count) * 100.0 / f64::from(snapshot.remaining_tickets))
             }
             _ => 0.0,
         };
         Ok(LookupResultDto {
             found: participant.is_some(),
-            session: PublicSessionDto::from(session),
+            session: snapshot.session.clone(),
             participant,
-            remaining_participants: rem_p,
-            remaining_tickets: rem_t,
+            remaining_participants: snapshot.remaining_participants,
+            remaining_tickets: snapshot.remaining_tickets,
             win_probability_percent: probability,
         })
     }
@@ -1172,4 +1321,190 @@ fn normalize_optional_date(raw: Option<&str>) -> Result<String, ApiError> {
 
 fn build_tier_label(ticket_count: u32, _session: &DrawSessionRecord) -> String {
     format!("{ticket_count}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lookup_cache_serves_and_invalidates_on_filter_toggle() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let hub = Arc::new(LiveHub::new());
+        let service = DrawService::new(Arc::clone(&store), hub);
+
+        let created = service
+            .create_session(SessionFormInput {
+                name: "Year End".to_string(),
+                branch_name: "HQ".to_string(),
+                cutoff_date: None,
+                years_per_bonus_ticket: None,
+                max_tickets_per_person: None,
+                min_months_eligible: None,
+                source_session_id: None,
+            })
+            .await
+            .unwrap();
+
+        let inserts = vec![
+            ParticipantInsert {
+                employee_code: "001".to_string(),
+                full_name: Some("Alice".to_string()),
+                chinese_name: None,
+                department_name: Some("IT".to_string()),
+                hire_date: None,
+                seniority_years: 0,
+                ticket_count: 2,
+                is_business_trip: false,
+                is_maternity_leave: false,
+                is_remote: false,
+                eligible: true,
+                status: "ELIGIBLE".to_string(),
+            },
+            ParticipantInsert {
+                employee_code: "002".to_string(),
+                full_name: Some("Bob".to_string()),
+                chinese_name: None,
+                department_name: Some("HR".to_string()),
+                hire_date: None,
+                seniority_years: 0,
+                ticket_count: 2,
+                is_business_trip: false,
+                is_maternity_leave: true,
+                is_remote: false,
+                eligible: true,
+                status: "ELIGIBLE".to_string(),
+            },
+        ];
+        store
+            .replace_session_participants(created.id, None, "test.xlsx", true, &inserts)
+            .await
+            .unwrap();
+
+        let pub_s = service.get_public_session(created.id).await.unwrap();
+        assert_eq!(pub_s.name, "Year End");
+        assert_eq!(pub_s.public_id, created.public_id);
+        assert_eq!(
+            service.resolve_session_id(&created.public_id).await.unwrap(),
+            created.id
+        );
+        assert_eq!(
+            service.resolve_session_id(&created.id.to_string()).await.unwrap(),
+            created.id
+        );
+        assert!(!pub_s.exclude_maternity_remote);
+
+        let r1 = service.lookup_employee(created.id, "001").await.unwrap();
+        assert!(r1.found);
+        assert_eq!(r1.remaining_participants, 2);
+        assert_eq!(r1.remaining_tickets, 4);
+        assert_eq!(r1.win_probability_percent, 50.0);
+
+        service.set_exclude_maternity_remote(created.id, true).await.unwrap();
+        let r2 = service.lookup_employee(created.id, "001").await.unwrap();
+        assert_eq!(r2.remaining_participants, 1);
+        assert_eq!(r2.remaining_tickets, 2);
+        assert_eq!(r2.win_probability_percent, 100.0);
+        let r3 = service.lookup_employee(created.id, "002").await.unwrap();
+        assert!(r3.found);
+        assert_eq!(r3.win_probability_percent, 0.0);
+    }
+
+    #[tokio::test]
+    async fn rotate_mc_pin_invalidates_old_pin_and_publishes_event() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let hub = Arc::new(LiveHub::new());
+        let service = DrawService::new(Arc::clone(&store), Arc::clone(&hub));
+
+        let created = service
+            .create_session(SessionFormInput {
+                name: "Year End".to_string(),
+                branch_name: "HQ".to_string(),
+                cutoff_date: None,
+                years_per_bonus_ticket: None,
+                max_tickets_per_person: None,
+                min_months_eligible: None,
+                source_session_id: None,
+            })
+            .await
+            .unwrap();
+        let old_pin = created.mc_pin.clone();
+        assert!(service.verify_mc_pin(created.id, &old_pin).await.is_ok());
+
+        let mut rx = hub.subscribe(created.id);
+        let updated = service.rotate_mc_pin(created.id).await.unwrap();
+        let ev = rx.try_recv().expect("expected MC_PIN_ROTATED event");
+        assert_eq!(ev.action, "MC_PIN_ROTATED");
+        assert_eq!(ev.session_id, created.id);
+
+        assert!(service.verify_mc_pin(created.id, &updated.mc_pin).await.is_ok());
+        if updated.mc_pin != old_pin {
+            let err = service.verify_mc_pin(created.id, &old_pin).await.unwrap_err();
+            assert_eq!(err.code, "INVALID_MC_PIN");
+        }
+    }
+
+    #[tokio::test]
+    async fn business_trip_winner_sets_flag_and_blocks_void() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let hub = Arc::new(LiveHub::new());
+        let service = DrawService::new(Arc::clone(&store), Arc::clone(&hub));
+
+        let session = service
+            .create_session(SessionFormInput {
+                name: "Year End".to_string(),
+                branch_name: "HQ".to_string(),
+                cutoff_date: None,
+                years_per_bonus_ticket: None,
+                max_tickets_per_person: None,
+                min_months_eligible: None,
+                source_session_id: None,
+            })
+            .await
+            .unwrap();
+
+        let inserts = vec![ParticipantInsert {
+            employee_code: "06022043".to_string(),
+            full_name: Some("Business Trip Employee".to_string()),
+            chinese_name: None,
+            department_name: Some("IT".to_string()),
+            hire_date: None,
+            seniority_years: 0,
+            ticket_count: 2,
+            is_business_trip: true,
+            is_maternity_leave: false,
+            is_remote: false,
+            eligible: true,
+            status: "ELIGIBLE".to_string(),
+        }];
+        store
+            .replace_session_participants(session.id, None, "test.xlsx", true, &inserts)
+            .await
+            .unwrap();
+
+        service.lock_session(session.id, "admin").await.unwrap();
+        let committed = service.commit_round(session.id, "mc").await.unwrap();
+        service.start_round(session.id, committed.round_no, "mc").await.unwrap();
+
+        let mut rx = hub.subscribe(session.id);
+        let won = service.stop_round(session.id, committed.round_no, Some("seed-1"), "mc").await.unwrap();
+        assert!(won.winner_is_business_trip);
+        assert_eq!(won.winner_employee_code.as_deref(), Some("06022043"));
+
+        let ev = rx.try_recv().expect("expected ROUND_WON event");
+        assert_eq!(ev.action, "ROUND_WON");
+        assert_eq!(ev.payload["winner_is_business_trip"], serde_json::json!(true));
+
+        let stage = service.get_stage_state(session.id).await.unwrap();
+        assert_eq!(
+            stage.active_round.as_ref().map(|r| r.winner_is_business_trip),
+            Some(true)
+        );
+
+        let err = service
+            .void_absent_round(session.id, committed.round_no, Some("Absent"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "BUSINESS_TRIP_CANNOT_VOID");
+    }
 }

@@ -4,6 +4,7 @@ export type RoundStatus = 'COMMITTED' | 'SPINNING' | 'WON' | 'VOIDED_ABSENT';
 
 export type DatabaseBackend = 'sqlite' | 'postgres' | 'mssql';
 export type DatabaseSource = 'env' | 'config' | 'default';
+export type UserRole = 'admin' | 'branch_admin';
 
 export interface DatabaseInfo {
   backend: DatabaseBackend;
@@ -37,7 +38,18 @@ export interface AuthStatus {
   authenticated: boolean;
   username: string | null;
   role: string | null;
+  branch_id?: number | null;
+  branch_name?: string | null;
   database?: DatabaseInfo;
+}
+
+export interface AdminUser {
+  id: number;
+  username: string;
+  role: UserRole;
+  branch_id: number | null;
+  branch_name: string | null;
+  created_at: string;
 }
 
 export interface Branch {
@@ -48,6 +60,7 @@ export interface Branch {
 
 export interface PublicSession {
   id: number;
+  public_id: string;
   name: string;
   branch_id: number;
   branch_name: string;
@@ -221,7 +234,13 @@ export interface LookupResult {
 }
 
 export interface LiveEvent {
-  action: 'SESSION_STATUS_CHANGED' | 'ROUND_COMMITTED' | 'ROUND_SPINNING' | 'ROUND_WON' | 'ROUND_VOIDED';
+  action:
+    | 'SESSION_STATUS_CHANGED'
+    | 'ROUND_COMMITTED'
+    | 'ROUND_SPINNING'
+    | 'ROUND_WON'
+    | 'ROUND_VOIDED'
+    | 'MC_PIN_ROTATED';
   session_id: number;
   round_no: number | null;
   remaining_participants: number;

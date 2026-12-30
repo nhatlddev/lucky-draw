@@ -160,6 +160,22 @@ pub fn generate_server_seed() -> String {
     bytes_to_hex(&bytes)
 }
 
+pub fn generate_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = bytes_to_hex(&bytes);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
 pub fn generate_mc_pin() -> String {
     let val = next_csprng_u64_unbiased(1_000_000);
     format!("{val:06}")
@@ -562,5 +578,20 @@ mod tests {
         let encoded = format_ticket_numbers(&[14, 89, 245]);
         assert_eq!(encoded, "14,89,245");
         assert_eq!(parse_ticket_numbers(Some(&encoded)), vec![14, 89, 245]);
+    }
+
+    #[test]
+    fn generate_uuid_v4_matches_rfc4122_format_and_uniqueness() {
+        let u1 = generate_uuid_v4();
+        let u2 = generate_uuid_v4();
+        assert_eq!(u1.len(), 36);
+        assert_ne!(u1, u2);
+        let bytes = u1.as_bytes();
+        for pos in [8, 13, 18, 23] {
+            assert_eq!(bytes[pos], b'-');
+        }
+
+        assert_eq!(bytes[14], b'4');
+        assert!(matches!(bytes[19], b'8' | b'9' | b'a' | b'b'));
     }
 }

@@ -100,11 +100,33 @@ impl Store {
         }
     }
 
-    pub async fn create_user(&self, username: &str, password_hash: &str, role: &str) -> StoreResult<UserRecord> {
+    pub async fn create_user(
+        &self,
+        username: &str,
+        password_hash: &str,
+        role: &str,
+        branch_id: Option<i64>,
+    ) -> StoreResult<UserRecord> {
         match &*self.inner.read().await {
-            Backend::Sqlite(b) => b.create_user(username, password_hash, role),
-            Backend::Postgres(b) => b.create_user(username, password_hash, role).await,
-            Backend::Mssql(b) => b.create_user(username, password_hash, role).await,
+            Backend::Sqlite(b) => b.create_user(username, password_hash, role, branch_id),
+            Backend::Postgres(b) => b.create_user(username, password_hash, role, branch_id).await,
+            Backend::Mssql(b) => b.create_user(username, password_hash, role, branch_id).await,
+        }
+    }
+
+    pub async fn list_users(&self) -> StoreResult<Vec<UserRecord>> {
+        match &*self.inner.read().await {
+            Backend::Sqlite(b) => b.list_users(),
+            Backend::Postgres(b) => b.list_users().await,
+            Backend::Mssql(b) => b.list_users().await,
+        }
+    }
+
+    pub async fn find_user_by_id(&self, user_id: i64) -> StoreResult<Option<UserRecord>> {
+        match &*self.inner.read().await {
+            Backend::Sqlite(b) => b.find_user_by_id(user_id),
+            Backend::Postgres(b) => b.find_user_by_id(user_id).await,
+            Backend::Mssql(b) => b.find_user_by_id(user_id).await,
         }
     }
 
@@ -113,6 +135,22 @@ impl Store {
             Backend::Sqlite(b) => b.find_user_by_username(username),
             Backend::Postgres(b) => b.find_user_by_username(username).await,
             Backend::Mssql(b) => b.find_user_by_username(username).await,
+        }
+    }
+
+    pub async fn update_user_password(&self, user_id: i64, password_hash: &str) -> StoreResult<()> {
+        match &*self.inner.read().await {
+            Backend::Sqlite(b) => b.update_user_password(user_id, password_hash),
+            Backend::Postgres(b) => b.update_user_password(user_id, password_hash).await,
+            Backend::Mssql(b) => b.update_user_password(user_id, password_hash).await,
+        }
+    }
+
+    pub async fn delete_user(&self, user_id: i64) -> StoreResult<()> {
+        match &*self.inner.read().await {
+            Backend::Sqlite(b) => b.delete_user(user_id),
+            Backend::Postgres(b) => b.delete_user(user_id).await,
+            Backend::Mssql(b) => b.delete_user(user_id).await,
         }
     }
 
@@ -158,6 +196,14 @@ impl Store {
         }
     }
 
+    pub async fn get_branch(&self, branch_id: i64) -> StoreResult<BranchRecord> {
+        match &*self.inner.read().await {
+            Backend::Sqlite(b) => b.get_branch(branch_id),
+            Backend::Postgres(b) => b.get_branch(branch_id).await,
+            Backend::Mssql(b) => b.get_branch(branch_id).await,
+        }
+    }
+
     pub async fn ensure_branch(&self, name: &str) -> StoreResult<BranchRecord> {
         match &*self.inner.read().await {
             Backend::Sqlite(b) => b.ensure_branch(name),
@@ -181,6 +227,14 @@ impl Store {
             Backend::Sqlite(b) => b.get_session(session_id),
             Backend::Postgres(b) => b.get_session(session_id).await,
             Backend::Mssql(b) => b.get_session(session_id).await,
+        }
+    }
+
+    pub async fn get_session_by_public_id(&self, public_id: &str) -> StoreResult<DrawSessionRecord> {
+        match &*self.inner.read().await {
+            Backend::Sqlite(b) => b.get_session_by_public_id(public_id),
+            Backend::Postgres(b) => b.get_session_by_public_id(public_id).await,
+            Backend::Mssql(b) => b.get_session_by_public_id(public_id).await,
         }
     }
 

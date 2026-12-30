@@ -997,6 +997,7 @@ name = "ld-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "ld-core",
  "postgres",
  "r2d2_postgres",
  "refinery",

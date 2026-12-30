@@ -351,6 +351,8 @@ pub struct UserRecord {
     pub username: String,
     pub password_hash: String,
     pub role: String,
+    pub branch_id: Option<i64>,
+    pub branch_name: Option<String>,
     pub created_at: String,
 }
 
@@ -360,7 +362,15 @@ pub struct AuthSessionRecord {
     pub user_id: i64,
     pub username: String,
     pub role: String,
+    pub branch_id: Option<i64>,
+    pub branch_name: Option<String>,
     pub expires_at: String,
+}
+
+impl AuthSessionRecord {
+    pub fn is_super_admin(&self) -> bool {
+        self.role == ld_core::ROLE_SUPER_ADMIN && self.branch_id.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -373,6 +383,7 @@ pub struct BranchRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrawSessionRecord {
     pub id: i64,
+    pub public_id: String,
     pub name: String,
     pub branch_id: i64,
     pub branch_name: String,
@@ -397,6 +408,7 @@ pub struct DrawSessionRecord {
 
 #[derive(Debug, Clone)]
 pub struct NewDrawSession<'a> {
+    pub public_id: &'a str,
     pub name: &'a str,
     pub branch_name: &'a str,
     pub cutoff_date: &'a str,

@@ -306,7 +306,7 @@ mod tests {
         };
         assert_eq!(versions(runner_sqlite()), versions(runner_postgres()));
         assert_eq!(versions(runner_sqlite()), versions(runner_mssql()));
-        assert_eq!(latest_version(), 2);
+        assert_eq!(latest_version(), 4);
     }
 
     #[test]
@@ -315,7 +315,7 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         migrate_sqlite(&mut conn).unwrap();
         migrate_sqlite(&mut conn).unwrap();
-        assert_eq!(sqlite_history_count(&conn).unwrap(), 2);
-        assert_eq!(sqlite_schema_version(&conn).unwrap(), 2);
+        assert_eq!(sqlite_history_count(&conn).unwrap(), 4);
+        assert_eq!(sqlite_schema_version(&conn).unwrap(), 4);
     }
 }

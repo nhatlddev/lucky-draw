@@ -12,3 +12,6 @@ pub const SERVER_SEED_BYTES: usize = 32;
 pub const MC_PIN_DIGITS: u32 = 6;
 pub const MAX_EXCEL_HEADER_SCAN_ROWS: usize = 15;
 pub const MAX_EXCEL_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+
+pub const ROLE_SUPER_ADMIN: &str = "admin";
+pub const ROLE_BRANCH_ADMIN: &str = "branch_admin";

@@ -204,16 +204,69 @@
     radial-gradient(ellipse at 50% 15%, #b82028 0%, #861219 52%, #52090f 100%);
   display: flex;
   flex-direction: column;
-  padding: 24px 32px;
+  padding: clamp(12px, 2vh, 24px) clamp(14px, 2.2vw, 32px);
   position: relative;
   overflow: hidden;
   user-select: none;
 }
 
+.ld-stage-header {
+  display: flex;
+  flex-wrap: nowrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+  margin-bottom: clamp(10px, 1.8vh, 22px);
+}
+
+.ld-stage-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: clamp(10px, 1.2vw, 16px);
+  min-width: 0;
+  flex: 1;
+}
+
+.ld-stage-mark {
+  width: clamp(38px, 5vh, 48px);
+  height: clamp(38px, 5vh, 48px);
+  flex-shrink: 0;
+  border-radius: 12px;
+  border: 1px solid rgba(245, 214, 138, 0.65);
+  display: grid;
+  place-items: center;
+  color: #f5d68a;
+  font-size: clamp(18px, 2.5vh, 24px);
+  font-weight: 800;
+  background: rgba(192, 30, 38, 0.65);
+}
+
+.ld-stage-eyebrow {
+  font-size: clamp(10px, 1.3vh, 12px);
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: rgba(245, 214, 138, 0.9);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ld-stage-heading {
+  margin: 0;
+  font-size: clamp(18px, min(2.8vw, 4.4vh), 38px);
+  font-weight: 800;
+  line-height: 1.15;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .ld-stage-main {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: clamp(10px, 1.8vh, 20px);
+  min-width: 0;
   min-height: 0;
   height: 100%;
 }
@@ -221,7 +274,9 @@
 .ld-stage-frame {
   flex: 1;
   width: 100%;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -232,7 +287,165 @@
   background: rgba(46, 6, 10, 0.36);
   backdrop-filter: blur(6px);
   position: relative;
-  padding: 40px 36px;
+  padding: clamp(18px, 3vh, 38px) clamp(16px, 2.5vw, 36px);
+}
+
+.ld-stage-spin {
+  width: 100%;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: clamp(6px, 1.4vh, 14px);
+}
+
+.ld-spin-round {
+  font-size: clamp(12px, 1.8vh, 16px);
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: #f5d68a;
+  height: 1.4em;
+  line-height: 1.4em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.ld-spin-code {
+  font-size: clamp(32px, min(6vw, 9.5vh), 76px);
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  height: 1.15em;
+  line-height: 1.15em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.ld-spin-name {
+  font-size: clamp(22px, min(4.2vw, 6.8vh), 52px);
+  font-weight: 700;
+  color: #fff;
+  height: 1.25em;
+  line-height: 1.25em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.ld-spin-cn {
+  font-size: clamp(18px, min(2.8vw, 4.6vh), 34px);
+  color: rgba(255, 248, 237, 0.9);
+  height: 1.25em;
+  line-height: 1.25em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.ld-spin-dept {
+  font-size: clamp(14px, min(2vw, 3.2vh), 24px);
+  color: rgba(245, 214, 138, 0.92);
+  height: 1.3em;
+  line-height: 1.3em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.ld-stage-winner-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: clamp(8px, 1.8vh, 20px);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ld-winner-heading {
+  font-size: clamp(12px, min(1.9vw, 2.8vh), 24px);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #f5d68a;
+  font-weight: 700;
+  text-wrap: balance;
+}
+
+.ld-winner-ticket-pill {
+  border: 1px solid rgba(245, 214, 138, 0.78);
+  background: rgba(245, 214, 138, 0.18);
+  border-radius: 16px;
+  padding: clamp(6px, 1.2vh, 10px) clamp(16px, 2.4vw, 30px);
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 8px 14px;
+  max-width: 100%;
+}
+
+.ld-winner-ticket-label {
+  font-size: clamp(12px, min(1.5vw, 2.3vh), 19px);
+  text-transform: uppercase;
+  color: rgba(255, 248, 237, 0.92);
+}
+
+.ld-winner-ticket-no {
+  font-size: clamp(26px, min(4.2vw, 6.8vh), 54px);
+  font-weight: 900;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ld-winner-name {
+  font-size: clamp(28px, min(6.2vw, 10.5vh), 88px);
+  font-weight: 900;
+  line-height: 1.08;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.ld-winner-cn {
+  font-size: clamp(22px, min(4.2vw, 7vh), 58px);
+  font-weight: 700;
+  color: #fff8ed;
+  line-height: 1.15;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.ld-winner-bt-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: clamp(4px, 0.8vh, 6px) clamp(14px, 1.8vw, 22px);
+  border-radius: 999px;
+  border: 1px solid rgba(125, 211, 252, 0.85);
+  background: rgba(14, 116, 144, 0.55);
+  color: #e0f2fe;
+  font-size: clamp(13px, min(1.8vw, 2.8vh), 24px);
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+.ld-winner-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 28px;
+  font-size: clamp(14px, min(2.2vw, 3.4vh), 28px);
+  color: rgba(255, 248, 237, 0.94);
+  margin-top: clamp(2px, 0.6vh, 8px);
+  max-width: 100%;
+  text-wrap: balance;
 }
 
 .ld-stage-frame::before {
@@ -261,11 +474,62 @@
   border: 1px solid rgba(245, 214, 138, 0.35);
   border-radius: 20px;
   background: rgba(46, 6, 10, 0.34);
-  padding: 18px;
+  padding: clamp(12px, 1.8vh, 18px);
   display: flex;
   flex-direction: column;
+  gap: 12px;
   height: 100%;
+  min-width: 0;
   min-height: 0;
+}
+
+.ld-stage-qr-card {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border-radius: 14px;
+  border: 1px solid rgba(245, 214, 138, 0.45);
+  background: rgba(46, 6, 10, 0.55);
+}
+
+.ld-stage-qr-box {
+  flex-shrink: 0;
+  padding: 6px;
+  border-radius: 10px;
+  background: #ffffff;
+  display: grid;
+  place-items: center;
+  line-height: 0;
+}
+
+.ld-stage-qr-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ld-stage-qr-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: #f5d68a;
+  letter-spacing: 0.04em;
+  line-height: 1.2;
+}
+
+.ld-stage-qr-zh {
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff8ed;
+  line-height: 1.2;
+}
+
+.ld-stage-qr-sub {
+  font-size: 11px;
+  color: rgba(255, 248, 237, 0.78);
+  line-height: 1.3;
 }
 
 .ld-winner-list {
@@ -310,11 +574,29 @@
 }
 
 .ld-stage-metric {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-width: 0;
   border: 1px solid rgba(245, 214, 138, 0.3);
   border-radius: 14px;
   background: rgba(46, 6, 10, 0.34);
-  padding: 12px 16px;
+  padding: clamp(8px, 1.2vh, 12px) clamp(8px, 1.2vw, 16px);
   text-align: center;
+}
+
+.ld-stage-metric-label {
+  font-size: clamp(11px, 1.35vh, 12px);
+  color: rgba(255, 248, 237, 0.78);
+  line-height: 1.25;
+}
+
+.ld-stage-metric-val {
+  font-size: clamp(18px, min(3vw, 3.6vh), 28px);
+  font-weight: 700;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
 }
 
 .ld-session-list {
@@ -346,6 +628,18 @@
   gap: 10px;
 }
 
+.ld-lookup-session-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--tet-border);
+  background: #fdfaf5;
+}
+
 .ld-db-actions {
   display: flex;
   justify-content: space-between;
@@ -357,8 +651,8 @@
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 320px;
-  gap: 24px;
+  grid-template-columns: minmax(0, 1fr) clamp(268px, 23vw, 340px);
+  gap: clamp(14px, 1.8vw, 24px);
   align-items: stretch;
 }
 
@@ -367,7 +661,7 @@
   flex-shrink: 0;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 16px;
+  gap: clamp(8px, 1.2vw, 16px);
 }
 
 @keyframes ldPopIn {
@@ -423,6 +717,25 @@
   }
 }
 
+@media (max-height: 760px) and (min-width: 961px) {
+  .ld-stage {
+    padding: 12px 20px;
+  }
+  .ld-stage-header {
+    margin-bottom: 10px;
+  }
+  .ld-stage-frame {
+    padding: 18px 22px;
+  }
+  .ld-stage-qr-box {
+    padding: 4px;
+  }
+  .ld-stage-qr-card {
+    padding: 8px;
+    gap: 10px;
+  }
+}
+
 @media (max-width: 991px) {
   .ld-session-list {
     max-height: 280px;
@@ -433,6 +746,9 @@
   .ld-stage {
     height: auto;
     overflow-y: auto;
+  }
+  .ld-stage-header {
+    flex-wrap: wrap;
   }
   .ld-stage-main {
     height: auto;
@@ -447,7 +763,9 @@
   }
   .ld-stage-side {
     height: auto;
-    max-height: 360px;
+  }
+  .ld-winner-list {
+    max-height: 300px;
   }
 }
 

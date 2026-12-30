@@ -30,6 +30,7 @@ impl SqliteBackend {
         let mut conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
         migrations::migrate_sqlite(&mut conn)?;
+        backfill_missing_public_ids_sqlite(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             description: format!("sqlite://{}", path.display()),
@@ -40,6 +41,7 @@ impl SqliteBackend {
         let mut conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         migrations::migrate_sqlite(&mut conn)?;
+        backfill_missing_public_ids_sqlite(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             description: "sqlite://:memory:".to_string(),
@@ -62,12 +64,18 @@ impl SqliteBackend {
         Ok(count)
     }
 
-    pub fn create_user(&self, username: &str, password_hash: &str, role: &str) -> StoreResult<UserRecord> {
+    pub fn create_user(
+        &self,
+        username: &str,
+        password_hash: &str,
+        role: &str,
+        branch_id: Option<i64>,
+    ) -> StoreResult<UserRecord> {
         let conn = self.lock();
         let now = now_utc();
         conn.execute(
-            "INSERT INTO users (username, password_hash, role, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![username, password_hash, role, now],
+            "INSERT INTO users (username, password_hash, role, branch_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![username, password_hash, role, branch_id, now],
         )
         .map_err(|e| match e {
             rusqlite::Error::SqliteFailure(err, _)
@@ -78,32 +86,86 @@ impl SqliteBackend {
             other => StoreError::Sql(other),
         })?;
         let id = conn.last_insert_rowid();
-        Ok(UserRecord {
-            id,
-            username: username.to_string(),
-            password_hash: password_hash.to_string(),
-            role: role.to_string(),
-            created_at: now,
-        })
+        conn.query_row(
+            "SELECT u.id, u.username, u.password_hash, u.role, u.branch_id, b.name, u.created_at
+             FROM users u
+             LEFT JOIN branches b ON b.id = u.branch_id
+             WHERE u.id = ?1",
+            params![id],
+            map_user,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn list_users(&self) -> StoreResult<Vec<UserRecord>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT u.id, u.username, u.password_hash, u.role, u.branch_id, b.name, u.created_at
+             FROM users u
+             LEFT JOIN branches b ON b.id = u.branch_id
+             ORDER BY CASE WHEN u.role = 'admin' AND u.branch_id IS NULL THEN 0 ELSE 1 END, LOWER(u.username) ASC",
+        )?;
+        let rows = stmt
+            .query_map([], map_user)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn find_user_by_id(&self, user_id: i64) -> StoreResult<Option<UserRecord>> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT u.id, u.username, u.password_hash, u.role, u.branch_id, b.name, u.created_at
+             FROM users u
+             LEFT JOIN branches b ON b.id = u.branch_id
+             WHERE u.id = ?1",
+            params![user_id],
+            map_user,
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn find_user_by_username(&self, username: &str) -> StoreResult<Option<UserRecord>> {
         let conn = self.lock();
         conn.query_row(
-            "SELECT id, username, password_hash, role, created_at FROM users WHERE LOWER(username) = LOWER(?1)",
+            "SELECT u.id, u.username, u.password_hash, u.role, u.branch_id, b.name, u.created_at
+             FROM users u
+             LEFT JOIN branches b ON b.id = u.branch_id
+             WHERE LOWER(u.username) = LOWER(?1)",
             params![username],
-            |r| {
-                Ok(UserRecord {
-                    id: r.get(0)?,
-                    username: r.get(1)?,
-                    password_hash: r.get(2)?,
-                    role: r.get(3)?,
-                    created_at: r.get(4)?,
-                })
-            },
+            map_user,
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    pub fn update_user_password(&self, user_id: i64, password_hash: &str) -> StoreResult<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+            params![password_hash, user_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound("User not found.".to_string()));
+        }
+
+        tx.execute("DELETE FROM auth_sessions WHERE user_id = ?1", params![user_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_user(&self, user_id: i64) -> StoreResult<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM auth_sessions WHERE user_id = ?1", params![user_id])?;
+        let changed = tx.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
+        if changed == 0 {
+            return Err(StoreError::NotFound("User not found.".to_string()));
+        }
+
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn create_auth_session(&self, token_hash: &str, user_id: i64, expires_at: &str) -> StoreResult<()> {
@@ -118,9 +180,10 @@ impl SqliteBackend {
     pub fn find_auth_session(&self, token_hash: &str, now_iso: &str) -> StoreResult<Option<AuthSessionRecord>> {
         let conn = self.lock();
         conn.query_row(
-            "SELECT s.token_hash, s.user_id, u.username, u.role, s.expires_at
+            "SELECT s.token_hash, s.user_id, u.username, u.role, u.branch_id, b.name, s.expires_at
              FROM auth_sessions s
              INNER JOIN users u ON u.id = s.user_id
+             LEFT JOIN branches b ON b.id = u.branch_id
              WHERE s.token_hash = ?1 AND s.expires_at > ?2",
             params![token_hash, now_iso],
             |r| {
@@ -129,7 +192,9 @@ impl SqliteBackend {
                     user_id: r.get(1)?,
                     username: r.get(2)?,
                     role: r.get(3)?,
-                    expires_at: r.get(4)?,
+                    branch_id: r.get(4)?,
+                    branch_name: r.get(5)?,
+                    expires_at: r.get(6)?,
                 })
             },
         )
@@ -166,6 +231,23 @@ impl SqliteBackend {
         Ok(rows)
     }
 
+    pub fn get_branch(&self, branch_id: i64) -> StoreResult<BranchRecord> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id, name, created_at FROM branches WHERE id = ?1",
+            params![branch_id],
+            |r| {
+                Ok(BranchRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    created_at: r.get(2)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("Branch #{branch_id} not found.")))
+    }
+
     pub fn ensure_branch(&self, name: &str) -> StoreResult<BranchRecord> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -185,7 +267,7 @@ impl SqliteBackend {
                     s.max_tickets_per_person, s.min_months_eligible, s.status, s.mc_pin,
                     s.excel_filename, s.imported_at, s.pool_hash, s.total_participants,
                     s.total_tickets, s.exclude_maternity_remote, s.locked_at, s.locked_by,
-                    s.created_at, s.updated_at
+                    s.created_at, s.updated_at, s.public_id
              FROM draw_sessions s
              INNER JOIN branches b ON b.id = s.branch_id",
         );
@@ -212,6 +294,24 @@ impl SqliteBackend {
         get_session_tx(&conn, session_id)
     }
 
+    pub fn get_session_by_public_id(&self, public_id: &str) -> StoreResult<DrawSessionRecord> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT s.id, s.name, s.branch_id, b.name, s.cutoff_date, s.years_per_bonus_ticket,
+                    s.max_tickets_per_person, s.min_months_eligible, s.status, s.mc_pin,
+                    s.excel_filename, s.imported_at, s.pool_hash, s.total_participants,
+                    s.total_tickets, s.exclude_maternity_remote, s.locked_at, s.locked_by,
+                    s.created_at, s.updated_at, s.public_id
+             FROM draw_sessions s
+             INNER JOIN branches b ON b.id = s.branch_id
+             WHERE LOWER(s.public_id) = LOWER(?1)",
+            params![public_id.trim()],
+            map_session,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("Session '{public_id}' not found.")))
+    }
+
     pub fn create_session(&self, input: &NewDrawSession<'_>) -> StoreResult<DrawSessionRecord> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -219,11 +319,12 @@ impl SqliteBackend {
         let now = now_14();
         tx.execute(
             "INSERT INTO draw_sessions (
-                name, branch_id, cutoff_date, years_per_bonus_ticket, max_tickets_per_person,
+                public_id, name, branch_id, cutoff_date, years_per_bonus_ticket, max_tickets_per_person,
                 min_months_eligible, status, mc_pin, total_participants, total_tickets,
                 created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'DRAFT', ?7, 0, 0, ?8, ?8)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'DRAFT', ?8, 0, 0, ?9, ?9)",
             params![
+                input.public_id.trim(),
                 input.name.trim(),
                 branch.id,
                 input.cutoff_date,
@@ -769,6 +870,18 @@ impl SqliteBackend {
     }
 }
 
+fn map_user(r: &Row<'_>) -> rusqlite::Result<UserRecord> {
+    Ok(UserRecord {
+        id: r.get(0)?,
+        username: r.get(1)?,
+        password_hash: r.get(2)?,
+        role: r.get(3)?,
+        branch_id: r.get(4)?,
+        branch_name: r.get(5)?,
+        created_at: r.get(6)?,
+    })
+}
+
 fn ensure_branch_tx(conn: &Connection, name: &str) -> StoreResult<BranchRecord> {
     if let Some(existing) = conn
         .query_row(
@@ -799,13 +912,32 @@ fn ensure_branch_tx(conn: &Connection, name: &str) -> StoreResult<BranchRecord> 
     })
 }
 
+fn backfill_missing_public_ids_sqlite(conn: &Connection) -> StoreResult<()> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM draw_sessions WHERE public_id IS NULL OR TRIM(public_id) = ''",
+    )?;
+    let ids = stmt
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for id in ids {
+        let uuid = ld_core::generate_uuid_v4();
+        conn.execute(
+            "UPDATE draw_sessions SET public_id = ?1 WHERE id = ?2",
+            params![uuid, id],
+        )?;
+    }
+
+    Ok(())
+}
+
 fn get_session_tx(conn: &Connection, session_id: i64) -> StoreResult<DrawSessionRecord> {
     conn.query_row(
         "SELECT s.id, s.name, s.branch_id, b.name, s.cutoff_date, s.years_per_bonus_ticket,
                 s.max_tickets_per_person, s.min_months_eligible, s.status, s.mc_pin,
                 s.excel_filename, s.imported_at, s.pool_hash, s.total_participants,
                 s.total_tickets, s.exclude_maternity_remote, s.locked_at, s.locked_by,
-                s.created_at, s.updated_at
+                s.created_at, s.updated_at, s.public_id
          FROM draw_sessions s
          INNER JOIN branches b ON b.id = s.branch_id
          WHERE s.id = ?1",
@@ -818,8 +950,10 @@ fn get_session_tx(conn: &Connection, session_id: i64) -> StoreResult<DrawSession
 
 fn map_session(r: &Row<'_>) -> rusqlite::Result<DrawSessionRecord> {
     let exclude_int: i32 = r.get(15)?;
+    let public_id: Option<String> = r.get(20)?;
     Ok(DrawSessionRecord {
         id: r.get(0)?,
+        public_id: public_id.unwrap_or_default(),
         name: r.get(1)?,
         branch_id: r.get(2)?,
         branch_name: r.get(3)?,
@@ -910,8 +1044,10 @@ mod tests {
     #[test]
     fn branch_session_import_lock_and_round_lifecycle() {
         let store = SqliteBackend::open_in_memory().unwrap();
+        let public_id = ld_core::generate_uuid_v4();
         let s = store
             .create_session(&NewDrawSession {
+                public_id: &public_id,
                 name: "Tất niên 2026",
                 branch_name: "Bình Dương",
                 cutoff_date: "20261231",
@@ -921,6 +1057,8 @@ mod tests {
                 mc_pin: "123456",
             })
             .unwrap();
+        assert_eq!(s.public_id, public_id);
+        assert_eq!(store.get_session_by_public_id(&public_id).unwrap().id, s.id);
         assert_eq!(s.branch_name, "Bình Dương");
         assert_eq!(store.list_branches().unwrap().len(), 1);
 
@@ -1045,5 +1183,43 @@ mod tests {
         assert!(store.list_sessions(None).unwrap().is_empty());
         assert!(store.list_participants(s.id).unwrap().is_empty());
         assert!(store.list_rounds(s.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn user_branch_scope_and_session_revocation() {
+        let store = SqliteBackend::open_in_memory().unwrap();
+        let branch = store.ensure_branch("Tiền Giang").unwrap();
+        let super_user = store.create_user("rootadmin", "hash1", "admin", None).unwrap();
+        let branch_user = store
+            .create_user("tg_admin", "hash2", "branch_admin", Some(branch.id))
+            .unwrap();
+        assert!(super_user.branch_id.is_none());
+        assert_eq!(branch_user.branch_id, Some(branch.id));
+        assert_eq!(branch_user.branch_name.as_deref(), Some("Tiền Giang"));
+
+        let list = store.list_users().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].username, "rootadmin");
+        assert_eq!(list[1].username, "tg_admin");
+
+        store
+            .create_auth_session("tok-tg", branch_user.id, "2099-01-01T00:00:00Z")
+            .unwrap();
+        let sess = store
+            .find_auth_session("tok-tg", "2026-01-01T00:00:00Z")
+            .unwrap()
+            .expect("session should exist");
+        assert_eq!(sess.branch_id, Some(branch.id));
+        assert_eq!(sess.branch_name.as_deref(), Some("Tiền Giang"));
+        assert!(!sess.is_super_admin());
+
+        store.update_user_password(branch_user.id, "hash-new").unwrap();
+        assert!(store
+            .find_auth_session("tok-tg", "2026-01-01T00:00:00Z")
+            .unwrap()
+            .is_none());
+
+        store.delete_user(branch_user.id).unwrap();
+        assert!(store.find_user_by_id(branch_user.id).unwrap().is_none());
     }
 }

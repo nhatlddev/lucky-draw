@@ -99,6 +99,7 @@ impl PostgresBackend {
                 })?;
             let mut client = pool.get().map_err(map_pool_err)?;
             migrations::migrate_postgres(&mut client)?;
+            backfill_missing_public_ids_pg(&mut client)?;
             Ok::<Pool, StoreError>(pool)
         })
         .await
@@ -128,6 +129,7 @@ impl PostgresBackend {
         username: &str,
         password_hash: &str,
         role: &str,
+        branch_id: Option<i64>,
     ) -> StoreResult<UserRecord> {
         let username = username.to_string();
         let password_hash = password_hash.to_string();
@@ -136,10 +138,10 @@ impl PostgresBackend {
             let now = now_utc();
             let row = client
                 .query_one(
-                    "INSERT INTO ld_users (username, password_hash, role, created_at)
-                     VALUES ($1, $2, $3, $4)
+                    "INSERT INTO ld_users (username, password_hash, role, branch_id, created_at)
+                     VALUES ($1, $2, $3, $4, $5)
                      RETURNING id",
-                    &[&username, &password_hash, &role, &now],
+                    &[&username, &password_hash, &role, &branch_id, &now],
                 )
                 .map_err(|e| {
                     if is_unique_violation(&e) {
@@ -148,13 +150,49 @@ impl PostgresBackend {
                         map_err(e)
                     }
                 })?;
-            Ok(UserRecord {
-                id: row.get::<_, i64>(0),
-                username,
-                password_hash,
-                role,
-                created_at: now,
-            })
+            let id = row.get::<_, i64>(0);
+            let loaded = client
+                .query_one(
+                    "SELECT u.id, u.username, u.password_hash, u.role, u.branch_id, b.name, u.created_at
+                     FROM ld_users u
+                     LEFT JOIN ld_branches b ON b.id = u.branch_id
+                     WHERE u.id = $1",
+                    &[&id],
+                )
+                .map_err(map_err)?;
+            Ok(map_user(&loaded))
+        })
+        .await
+    }
+
+    pub async fn list_users(&self) -> StoreResult<Vec<UserRecord>> {
+        run_blocking(self.pool.clone(), |client| {
+            let rows = client
+                .query(
+                    "SELECT u.id, u.username, u.password_hash, u.role, u.branch_id, b.name, u.created_at
+                     FROM ld_users u
+                     LEFT JOIN ld_branches b ON b.id = u.branch_id
+                     ORDER BY CASE WHEN u.role = 'admin' AND u.branch_id IS NULL THEN 0 ELSE 1 END, LOWER(u.username) ASC",
+                    &[],
+                )
+                .map_err(map_err)?;
+            Ok(rows.iter().map(map_user).collect())
+        })
+        .await
+    }
+
+    pub async fn find_user_by_id(&self, user_id: i64) -> StoreResult<Option<UserRecord>> {
+        run_blocking(self.pool.clone(), move |client| {
+            let row = client
+                .query_opt(
+                    "SELECT u.id, u.username, u.password_hash, u.role, u.branch_id, b.name, u.created_at
+                     FROM ld_users u
+                     LEFT JOIN ld_branches b ON b.id = u.branch_id
+                     WHERE u.id = $1",
+                    &[&user_id],
+                )
+                .map_err(map_err)?;
+            Ok(row.as_ref().map(map_user))
         })
         .await
     }
@@ -164,18 +202,60 @@ impl PostgresBackend {
         run_blocking(self.pool.clone(), move |client| {
             let row = client
                 .query_opt(
-                    "SELECT id, username, password_hash, role, created_at
-                     FROM ld_users WHERE LOWER(username) = LOWER($1)",
+                    "SELECT u.id, u.username, u.password_hash, u.role, u.branch_id, b.name, u.created_at
+                     FROM ld_users u
+                     LEFT JOIN ld_branches b ON b.id = u.branch_id
+                     WHERE LOWER(u.username) = LOWER($1)",
                     &[&username],
                 )
                 .map_err(map_err)?;
-            Ok(row.map(|r| UserRecord {
-                id: r.get::<_, i64>(0),
-                username: r.get::<_, String>(1),
-                password_hash: r.get::<_, String>(2),
-                role: r.get::<_, String>(3),
-                created_at: r.get::<_, String>(4),
-            }))
+            Ok(row.as_ref().map(map_user))
+        })
+        .await
+    }
+
+    pub async fn update_user_password(&self, user_id: i64, password_hash: &str) -> StoreResult<()> {
+        let password_hash = password_hash.to_string();
+        run_blocking(self.pool.clone(), move |client| {
+            let mut tx = client.transaction().map_err(map_err)?;
+            let changed = tx
+                .execute(
+                    "UPDATE ld_users SET password_hash = $1 WHERE id = $2",
+                    &[&password_hash, &user_id],
+                )
+                .map_err(map_err)?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("User not found.".to_string()));
+            }
+
+            tx.execute(
+                "DELETE FROM ld_auth_sessions WHERE user_id = $1",
+                &[&user_id],
+            )
+            .map_err(map_err)?;
+            tx.commit().map_err(map_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_user(&self, user_id: i64) -> StoreResult<()> {
+        run_blocking(self.pool.clone(), move |client| {
+            let mut tx = client.transaction().map_err(map_err)?;
+            tx.execute(
+                "DELETE FROM ld_auth_sessions WHERE user_id = $1",
+                &[&user_id],
+            )
+            .map_err(map_err)?;
+            let changed = tx
+                .execute("DELETE FROM ld_users WHERE id = $1", &[&user_id])
+                .map_err(map_err)?;
+            if changed == 0 {
+                return Err(StoreError::NotFound("User not found.".to_string()));
+            }
+
+            tx.commit().map_err(map_err)?;
+            Ok(())
         })
         .await
     }
@@ -212,9 +292,10 @@ impl PostgresBackend {
         run_blocking(self.pool.clone(), move |client| {
             let row = client
                 .query_opt(
-                    "SELECT s.token_hash, s.user_id, u.username, u.role, s.expires_at
+                    "SELECT s.token_hash, s.user_id, u.username, u.role, u.branch_id, b.name, s.expires_at
                      FROM ld_auth_sessions s
                      INNER JOIN ld_users u ON u.id = s.user_id
+                     LEFT JOIN ld_branches b ON b.id = u.branch_id
                      WHERE s.token_hash = $1 AND s.expires_at > $2",
                     &[&token_hash, &now_iso],
                 )
@@ -224,7 +305,9 @@ impl PostgresBackend {
                 user_id: r.get::<_, i64>(1),
                 username: r.get::<_, String>(2),
                 role: r.get::<_, String>(3),
-                expires_at: r.get::<_, String>(4),
+                branch_id: r.get::<_, Option<i64>>(4),
+                branch_name: r.get::<_, Option<String>>(5),
+                expires_at: r.get::<_, String>(6),
             }))
         })
         .await
@@ -277,6 +360,24 @@ impl PostgresBackend {
         .await
     }
 
+    pub async fn get_branch(&self, branch_id: i64) -> StoreResult<BranchRecord> {
+        run_blocking(self.pool.clone(), move |client| {
+            let r = client
+                .query_opt(
+                    "SELECT id, name, created_at FROM ld_branches WHERE id = $1",
+                    &[&branch_id],
+                )
+                .map_err(map_err)?
+                .ok_or_else(|| StoreError::NotFound(format!("Branch #{branch_id} not found.")))?;
+            Ok(BranchRecord {
+                id: r.get::<_, i64>(0),
+                name: r.get::<_, String>(1),
+                created_at: r.get::<_, String>(2),
+            })
+        })
+        .await
+    }
+
     pub async fn ensure_branch(&self, name: &str) -> StoreResult<BranchRecord> {
         let trimmed = name.trim().to_string();
         if trimmed.is_empty() {
@@ -302,7 +403,7 @@ impl PostgresBackend {
                                 s.max_tickets_per_person, s.min_months_eligible, s.status, s.mc_pin,
                                 s.excel_filename, s.imported_at, s.pool_hash, s.total_participants,
                                 s.total_tickets, s.exclude_maternity_remote, s.locked_at, s.locked_by,
-                                s.created_at, s.updated_at
+                                s.created_at, s.updated_at, s.public_id
                          FROM ld_draw_sessions s
                          INNER JOIN ld_branches b ON b.id = s.branch_id
                          WHERE s.branch_id = $1
@@ -317,7 +418,7 @@ impl PostgresBackend {
                                 s.max_tickets_per_person, s.min_months_eligible, s.status, s.mc_pin,
                                 s.excel_filename, s.imported_at, s.pool_hash, s.total_participants,
                                 s.total_tickets, s.exclude_maternity_remote, s.locked_at, s.locked_by,
-                                s.created_at, s.updated_at
+                                s.created_at, s.updated_at, s.public_id
                          FROM ld_draw_sessions s
                          INNER JOIN ld_branches b ON b.id = s.branch_id
                          ORDER BY s.created_at DESC, s.id DESC",
@@ -337,7 +438,30 @@ impl PostgresBackend {
         .await
     }
 
+    pub async fn get_session_by_public_id(&self, public_id: &str) -> StoreResult<DrawSessionRecord> {
+        let public_id = public_id.trim().to_string();
+        run_blocking(self.pool.clone(), move |client| {
+            let row = client
+                .query_opt(
+                    "SELECT s.id, s.name, s.branch_id, b.name, s.cutoff_date, s.years_per_bonus_ticket,
+                            s.max_tickets_per_person, s.min_months_eligible, s.status, s.mc_pin,
+                            s.excel_filename, s.imported_at, s.pool_hash, s.total_participants,
+                            s.total_tickets, s.exclude_maternity_remote, s.locked_at, s.locked_by,
+                            s.created_at, s.updated_at, s.public_id
+                     FROM ld_draw_sessions s
+                     INNER JOIN ld_branches b ON b.id = s.branch_id
+                     WHERE LOWER(s.public_id) = LOWER($1)",
+                    &[&public_id],
+                )
+                .map_err(map_err)?
+                .ok_or_else(|| StoreError::NotFound(format!("Session '{public_id}' not found.")))?;
+            Ok(map_session(&row))
+        })
+        .await
+    }
+
     pub async fn create_session(&self, input: &NewDrawSession<'_>) -> StoreResult<DrawSessionRecord> {
+        let public_id = input.public_id.trim().to_string();
         let name = input.name.trim().to_string();
         let branch_name = input.branch_name.trim().to_string();
         let cutoff_date = input.cutoff_date.to_string();
@@ -351,12 +475,12 @@ impl PostgresBackend {
             let row = client
                 .query_one(
                     "INSERT INTO ld_draw_sessions (
-                        name, branch_id, cutoff_date, years_per_bonus_ticket, max_tickets_per_person,
+                        public_id, name, branch_id, cutoff_date, years_per_bonus_ticket, max_tickets_per_person,
                         min_months_eligible, status, mc_pin, total_participants, total_tickets,
                         created_at, updated_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, 'DRAFT', $7, 0, 0, $8, $8)
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'DRAFT', $8, 0, 0, $9, $9)
                     RETURNING id",
-                    &[&name, &branch.id, &cutoff_date, &years, &max_t, &min_m, &mc_pin, &now],
+                    &[&public_id, &name, &branch.id, &cutoff_date, &years, &max_t, &min_m, &mc_pin, &now],
                 )
                 .map_err(map_err)?;
             let id = row.get::<_, i64>(0);
@@ -1079,6 +1203,18 @@ impl PostgresBackend {
     }
 }
 
+fn map_user(r: &Row) -> UserRecord {
+    UserRecord {
+        id: r.get::<_, i64>(0),
+        username: r.get::<_, String>(1),
+        password_hash: r.get::<_, String>(2),
+        role: r.get::<_, String>(3),
+        branch_id: r.get::<_, Option<i64>>(4),
+        branch_name: r.get::<_, Option<String>>(5),
+        created_at: r.get::<_, String>(6),
+    }
+}
+
 fn ensure_branch_conn(client: &mut Client, name: &str) -> StoreResult<BranchRecord> {
     if let Some(r) = client
         .query_opt(
@@ -1108,6 +1244,27 @@ fn ensure_branch_conn(client: &mut Client, name: &str) -> StoreResult<BranchReco
     })
 }
 
+fn backfill_missing_public_ids_pg(client: &mut Client) -> StoreResult<()> {
+    let rows = client
+        .query(
+            "SELECT id FROM ld_draw_sessions WHERE public_id IS NULL OR BTRIM(public_id) = ''",
+            &[],
+        )
+        .map_err(map_err)?;
+    for r in rows {
+        let id = r.get::<_, i64>(0);
+        let uuid = ld_core::generate_uuid_v4();
+        client
+            .execute(
+                "UPDATE ld_draw_sessions SET public_id = $1 WHERE id = $2",
+                &[&uuid, &id],
+            )
+            .map_err(map_err)?;
+    }
+
+    Ok(())
+}
+
 fn get_session_conn(client: &mut Client, session_id: i64) -> StoreResult<DrawSessionRecord> {
     let row = client
         .query_opt(
@@ -1115,7 +1272,7 @@ fn get_session_conn(client: &mut Client, session_id: i64) -> StoreResult<DrawSes
                     s.max_tickets_per_person, s.min_months_eligible, s.status, s.mc_pin,
                     s.excel_filename, s.imported_at, s.pool_hash, s.total_participants,
                     s.total_tickets, s.exclude_maternity_remote, s.locked_at, s.locked_by,
-                    s.created_at, s.updated_at
+                    s.created_at, s.updated_at, s.public_id
              FROM ld_draw_sessions s
              INNER JOIN ld_branches b ON b.id = s.branch_id
              WHERE s.id = $1",
@@ -1129,6 +1286,7 @@ fn get_session_conn(client: &mut Client, session_id: i64) -> StoreResult<DrawSes
 fn map_session(r: &Row) -> DrawSessionRecord {
     DrawSessionRecord {
         id: r.get::<_, i64>(0),
+        public_id: r.get::<_, Option<String>>(20).unwrap_or_default(),
         name: r.get::<_, String>(1),
         branch_id: r.get::<_, i64>(2),
         branch_name: r.get::<_, String>(3),
