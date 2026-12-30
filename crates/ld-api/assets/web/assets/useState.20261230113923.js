@@ -1,1 +1,0 @@
-import{r as t}from"./index.20261230113923.js";const o=r=>{const e=t.useRef(!1),[s,u]=t.useState(r);t.useEffect(()=>(e.current=!1,()=>{e.current=!0}),[]);function a(f,n){n&&e.current||u(f)}return[s,a]};export{o as u};

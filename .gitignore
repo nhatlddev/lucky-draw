@@ -10,6 +10,7 @@
 # Frontend
 /web/node_modules
 /web/dist
+/crates/ld-api/assets/web
 *.tsbuildinfo
 
 # Runtime data & databases
