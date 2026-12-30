@@ -1,5 +1,6 @@
 import {
   AdminSession,
+  AdminUser,
   AuthStatus,
   Branch,
   DatabaseChoiceInput,
@@ -13,8 +14,21 @@ import {
   SetupDatabaseResponse,
   SimulationResult,
   StageState,
+  UserRole,
   VerifyResult,
 } from './types';
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
 
 async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(url, {
@@ -23,16 +37,23 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
   });
   if (!res.ok) {
     let msg = `Lỗi HTTP ${res.status}`;
+    let code: string | undefined;
     try {
       const data = await res.json();
       if (data && typeof data.message === 'string') {
         msg = data.message;
       }
+
+      if (data && typeof data.error === 'string') {
+        code = data.error;
+      } else if (data && typeof data.code === 'string') {
+        code = data.code;
+      }
     } catch {
       // ignore non-json error body
     }
 
-    throw new Error(msg);
+    throw new ApiError(msg, res.status, code);
   }
 
   return res.json() as Promise<T>;
@@ -66,37 +87,56 @@ export const api = {
   publicBranches: () => request<Branch[]>('/api/v1/public/branches'),
   publicSessions: (branchId?: number) =>
     request<PublicSession[]>(`/api/v1/public/sessions${branchId ? `?branch_id=${branchId}` : ''}`),
-  publicStage: (sessionId: number) => request<StageState>(`/api/v1/public/sessions/${sessionId}/stage`),
-  publicVerify: (sessionId: number) => request<VerifyResult>(`/api/v1/public/sessions/${sessionId}/verify`),
-  publicLookup: (sessionId: number, employeeCode: string) =>
-    request<LookupResult>(`/api/v1/public/lookup?session_id=${sessionId}&employee_code=${encodeURIComponent(employeeCode)}`),
+  publicSession: (sessionKey: string | number) =>
+    request<PublicSession>(`/api/v1/public/sessions/${encodeURIComponent(String(sessionKey))}`),
+  publicStage: (sessionKey: string | number) =>
+    request<StageState>(`/api/v1/public/sessions/${encodeURIComponent(String(sessionKey))}/stage`),
+  publicVerify: (sessionKey: string | number) =>
+    request<VerifyResult>(`/api/v1/public/sessions/${encodeURIComponent(String(sessionKey))}/verify`),
+  publicLookup: (sessionKey: string | number, employeeCode: string) =>
+    request<LookupResult>(
+      `/api/v1/public/lookup?session_id=${encodeURIComponent(String(sessionKey))}&employee_code=${encodeURIComponent(employeeCode)}`
+    ),
 
   // MC
-  mcVerifyPin: (sessionId: number, pin: string) =>
-    request<{ valid: boolean; session: PublicSession }>(`/api/v1/mc/sessions/${sessionId}/verify-pin`, jsonInit('POST', { pin })),
-  mcState: (sessionId: number, pin?: string) =>
-    request<StageState>(`/api/v1/mc/sessions/${sessionId}/state`, {
+  mcVerifyPin: (sessionKey: string | number, pin: string) =>
+    request<{ valid: boolean; session: PublicSession }>(
+      `/api/v1/mc/sessions/${encodeURIComponent(String(sessionKey))}/verify-pin`,
+      jsonInit('POST', { pin })
+    ),
+  mcState: (sessionKey: string | number, pin?: string) =>
+    request<StageState>(`/api/v1/mc/sessions/${encodeURIComponent(String(sessionKey))}/state`, {
       headers: pin ? { 'X-MC-Pin': pin } : {},
     }),
-  mcCommit: (sessionId: number, pin?: string) =>
-    request<RoundDto>(`/api/v1/mc/sessions/${sessionId}/rounds/commit`, jsonInit('POST', undefined, pin ? { 'X-MC-Pin': pin } : {})),
-  mcStart: (sessionId: number, roundNo: number, pin?: string, autoStopMs?: number) =>
+  mcCommit: (sessionKey: string | number, pin?: string) =>
     request<RoundDto>(
-      `/api/v1/mc/sessions/${sessionId}/rounds/${roundNo}/start`,
+      `/api/v1/mc/sessions/${encodeURIComponent(String(sessionKey))}/rounds/commit`,
+      jsonInit('POST', undefined, pin ? { 'X-MC-Pin': pin } : {})
+    ),
+  mcStart: (sessionKey: string | number, roundNo: number, pin?: string, autoStopMs?: number) =>
+    request<RoundDto>(
+      `/api/v1/mc/sessions/${encodeURIComponent(String(sessionKey))}/rounds/${roundNo}/start`,
       jsonInit('POST', autoStopMs ? { auto_stop_ms: autoStopMs } : undefined, pin ? { 'X-MC-Pin': pin } : {})
     ),
-  mcStop: (sessionId: number, roundNo: number, clientSeed?: string, pin?: string) =>
+  mcStop: (sessionKey: string | number, roundNo: number, clientSeed?: string, pin?: string) =>
     request<RoundDto>(
-      `/api/v1/mc/sessions/${sessionId}/rounds/${roundNo}/stop`,
+      `/api/v1/mc/sessions/${encodeURIComponent(String(sessionKey))}/rounds/${roundNo}/stop`,
       jsonInit('POST', { client_seed: clientSeed || null }, pin ? { 'X-MC-Pin': pin } : {})
     ),
-  mcVoidAbsent: (sessionId: number, roundNo: number, reason: string, pin?: string) =>
+  mcVoidAbsent: (sessionKey: string | number, roundNo: number, reason: string, pin?: string) =>
     request<RoundDto>(
-      `/api/v1/mc/sessions/${sessionId}/rounds/${roundNo}/void-absent`,
+      `/api/v1/mc/sessions/${encodeURIComponent(String(sessionKey))}/rounds/${roundNo}/void-absent`,
       jsonInit('POST', { reason }, pin ? { 'X-MC-Pin': pin } : {})
     ),
 
   // Admin
+  adminUsers: () => request<AdminUser[]>('/api/v1/admin/users'),
+  adminCreateUser: (input: { username: string; password: string; role: UserRole; branch_id?: number | null }) =>
+    request<AdminUser>('/api/v1/admin/users', jsonInit('POST', input)),
+  adminResetUserPassword: (userId: number, password: string) =>
+    request<{ ok: boolean }>(`/api/v1/admin/users/${userId}/password`, jsonInit('POST', { password })),
+  adminDeleteUser: (userId: number) =>
+    request<{ deleted: boolean }>(`/api/v1/admin/users/${userId}/delete`, { method: 'POST' }),
   adminBranches: () => request<Branch[]>('/api/v1/admin/branches'),
   adminCreateBranch: (name: string) => request<Branch>('/api/v1/admin/branches', jsonInit('POST', { name })),
   adminSessions: (branchId?: number) =>

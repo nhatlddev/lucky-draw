@@ -88,6 +88,7 @@ impl MssqlBackend {
     pub async fn open(config: MssqlConfig) -> StoreResult<Self> {
         let mut client = connect_client(&config).await?;
         migrations::migrate_mssql(&mut client).await?;
+        backfill_missing_public_ids_mssql(&mut client).await?;
 
         let description = config.describe();
         Ok(Self {
@@ -136,16 +137,22 @@ impl MssqlBackend {
         Ok(row.and_then(|r| r.get::<i64, _>(0)).unwrap_or(0))
     }
 
-    pub async fn create_user(&self, username: &str, password_hash: &str, role: &str) -> StoreResult<UserRecord> {
+    pub async fn create_user(
+        &self,
+        username: &str,
+        password_hash: &str,
+        role: &str,
+        branch_id: Option<i64>,
+    ) -> StoreResult<UserRecord> {
         let mut guard = self.get_client().await?;
         let client = guard.as_mut().unwrap();
         let now = now_utc();
         let row = client
             .query(
-                "INSERT INTO dbo.ld_users (username, password_hash, role, created_at)
+                "INSERT INTO dbo.ld_users (username, password_hash, role, branch_id, created_at)
                  OUTPUT INSERTED.id
-                 VALUES (@P1, @P2, @P3, @P4)",
-                &[&username, &password_hash, &role, &now.as_str()],
+                 VALUES (@P1, @P2, @P3, @P4, @P5)",
+                &[&username, &password_hash, &role, &branch_id, &now.as_str()],
             )
             .await
             .map_err(|e| {
@@ -165,13 +172,61 @@ impl MssqlBackend {
                 }
             })?
             .ok_or_else(|| StoreError::InvalidState("Did not receive user ID after insert.".to_string()))?;
-        Ok(UserRecord {
-            id: row.get::<i64, _>(0).unwrap_or(0),
-            username: username.to_string(),
-            password_hash: password_hash.to_string(),
-            role: role.to_string(),
-            created_at: now,
-        })
+        let id = row.get::<i64, _>(0).unwrap_or(0);
+        let loaded = client
+            .query(
+                "SELECT u.id, u.username, u.password_hash, u.role, u.branch_id, b.name, u.created_at
+                 FROM dbo.ld_users u
+                 LEFT JOIN dbo.ld_branches b ON b.id = u.branch_id
+                 WHERE u.id = @P1",
+                &[&id],
+            )
+            .await
+            .map_err(map_err)?
+            .into_row()
+            .await
+            .map_err(map_err)?
+            .ok_or_else(|| StoreError::NotFound("Newly created user not found.".to_string()))?;
+        Ok(map_user(&loaded))
+    }
+
+    pub async fn list_users(&self) -> StoreResult<Vec<UserRecord>> {
+        let mut guard = self.get_client().await?;
+        let rows = guard
+            .as_mut()
+            .unwrap()
+            .simple_query(
+                "SELECT u.id, u.username, u.password_hash, u.role, u.branch_id, b.name, u.created_at
+                 FROM dbo.ld_users u
+                 LEFT JOIN dbo.ld_branches b ON b.id = u.branch_id
+                 ORDER BY CASE WHEN u.role = 'admin' AND u.branch_id IS NULL THEN 0 ELSE 1 END, LOWER(u.username) ASC",
+            )
+            .await
+            .map_err(map_err)?
+            .into_first_result()
+            .await
+            .map_err(map_err)?;
+        Ok(rows.iter().map(map_user).collect())
+    }
+
+    pub async fn find_user_by_id(&self, user_id: i64) -> StoreResult<Option<UserRecord>> {
+        let mut guard = self.get_client().await?;
+        let row = guard
+            .as_mut()
+            .unwrap()
+            .query(
+                "SELECT u.id, u.username, u.password_hash, u.role, u.branch_id, b.name, u.created_at
+                 FROM dbo.ld_users u
+                 LEFT JOIN dbo.ld_branches b ON b.id = u.branch_id
+                 WHERE u.id = @P1",
+                &[&user_id],
+            )
+            .await
+            .map_err(map_err)?
+            .into_row()
+            .await
+            .map_err(map_err)?;
+        Ok(row.as_ref().map(map_user))
     }
 
     pub async fn find_user_by_username(&self, username: &str) -> StoreResult<Option<UserRecord>> {
@@ -179,8 +234,10 @@ impl MssqlBackend {
         let client = guard.as_mut().unwrap();
         let row = client
             .query(
-                "SELECT id, username, password_hash, role, created_at
-                 FROM dbo.ld_users WHERE LOWER(username) = LOWER(@P1)",
+                "SELECT u.id, u.username, u.password_hash, u.role, u.branch_id, b.name, u.created_at
+                 FROM dbo.ld_users u
+                 LEFT JOIN dbo.ld_branches b ON b.id = u.branch_id
+                 WHERE LOWER(u.username) = LOWER(@P1)",
                 &[&username],
             )
             .await
@@ -188,13 +245,46 @@ impl MssqlBackend {
             .into_row()
             .await
             .map_err(map_err)?;
-        Ok(row.map(|r| UserRecord {
-            id: r.get::<i64, _>(0).unwrap_or(0),
-            username: r.get::<&str, _>(1).unwrap_or("").to_string(),
-            password_hash: r.get::<&str, _>(2).unwrap_or("").to_string(),
-            role: r.get::<&str, _>(3).unwrap_or("admin").to_string(),
-            created_at: r.get::<&str, _>(4).unwrap_or("").to_string(),
-        }))
+        Ok(row.as_ref().map(map_user))
+    }
+
+    pub async fn update_user_password(&self, user_id: i64, password_hash: &str) -> StoreResult<()> {
+        let mut guard = self.get_client().await?;
+        let client = guard.as_mut().unwrap();
+        let res = client
+            .execute(
+                "UPDATE dbo.ld_users SET password_hash = @P1 WHERE id = @P2",
+                &[&password_hash, &user_id],
+            )
+            .await
+            .map_err(map_err)?;
+        if res.rows_affected().iter().sum::<u64>() == 0 {
+            return Err(StoreError::NotFound("User not found.".to_string()));
+        }
+
+        client
+            .execute("DELETE FROM dbo.ld_auth_sessions WHERE user_id = @P1", &[&user_id])
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    pub async fn delete_user(&self, user_id: i64) -> StoreResult<()> {
+        let mut guard = self.get_client().await?;
+        let client = guard.as_mut().unwrap();
+        client
+            .execute("DELETE FROM dbo.ld_auth_sessions WHERE user_id = @P1", &[&user_id])
+            .await
+            .map_err(map_err)?;
+        let res = client
+            .execute("DELETE FROM dbo.ld_users WHERE id = @P1", &[&user_id])
+            .await
+            .map_err(map_err)?;
+        if res.rows_affected().iter().sum::<u64>() == 0 {
+            return Err(StoreError::NotFound("User not found.".to_string()));
+        }
+
+        Ok(())
     }
 
     pub async fn create_auth_session(&self, token_hash: &str, user_id: i64, expires_at: &str) -> StoreResult<()> {
@@ -217,9 +307,10 @@ impl MssqlBackend {
         let client = guard.as_mut().unwrap();
         let row = client
             .query(
-                "SELECT s.token_hash, s.user_id, u.username, u.role, s.expires_at
+                "SELECT s.token_hash, s.user_id, u.username, u.role, u.branch_id, b.name, s.expires_at
                  FROM dbo.ld_auth_sessions s
                  INNER JOIN dbo.ld_users u ON u.id = s.user_id
+                 LEFT JOIN dbo.ld_branches b ON b.id = u.branch_id
                  WHERE s.token_hash = @P1 AND s.expires_at > @P2",
                 &[&token_hash, &now_iso],
             )
@@ -233,7 +324,9 @@ impl MssqlBackend {
             user_id: r.get::<i64, _>(1).unwrap_or(0),
             username: r.get::<&str, _>(2).unwrap_or("").to_string(),
             role: r.get::<&str, _>(3).unwrap_or("admin").to_string(),
-            expires_at: r.get::<&str, _>(4).unwrap_or("").to_string(),
+            branch_id: r.get::<i64, _>(4),
+            branch_name: r.get::<&str, _>(5).map(str::to_string),
+            expires_at: r.get::<&str, _>(6).unwrap_or("").to_string(),
         }))
     }
 
@@ -282,6 +375,28 @@ impl MssqlBackend {
             .collect())
     }
 
+    pub async fn get_branch(&self, branch_id: i64) -> StoreResult<BranchRecord> {
+        let mut guard = self.get_client().await?;
+        let row = guard
+            .as_mut()
+            .unwrap()
+            .query(
+                "SELECT id, name, created_at FROM dbo.ld_branches WHERE id = @P1",
+                &[&branch_id],
+            )
+            .await
+            .map_err(map_err)?
+            .into_row()
+            .await
+            .map_err(map_err)?
+            .ok_or_else(|| StoreError::NotFound(format!("Branch #{branch_id} not found.")))?;
+        Ok(BranchRecord {
+            id: row.get::<i64, _>(0).unwrap_or(0),
+            name: row.get::<&str, _>(1).unwrap_or("").to_string(),
+            created_at: row.get::<&str, _>(2).unwrap_or("").to_string(),
+        })
+    }
+
     pub async fn ensure_branch(&self, name: &str) -> StoreResult<BranchRecord> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -304,7 +419,7 @@ impl MssqlBackend {
                             s.max_tickets_per_person, s.min_months_eligible, s.status, s.mc_pin,
                             s.excel_filename, s.imported_at, s.pool_hash, s.total_participants,
                             s.total_tickets, s.exclude_maternity_remote, s.locked_at, s.locked_by,
-                            s.created_at, s.updated_at
+                            s.created_at, s.updated_at, s.public_id
                      FROM dbo.ld_draw_sessions s
                      INNER JOIN dbo.ld_branches b ON b.id = s.branch_id
                      WHERE s.branch_id = @P1
@@ -323,7 +438,7 @@ impl MssqlBackend {
                             s.max_tickets_per_person, s.min_months_eligible, s.status, s.mc_pin,
                             s.excel_filename, s.imported_at, s.pool_hash, s.total_participants,
                             s.total_tickets, s.exclude_maternity_remote, s.locked_at, s.locked_by,
-                            s.created_at, s.updated_at
+                            s.created_at, s.updated_at, s.public_id
                      FROM dbo.ld_draw_sessions s
                      INNER JOIN dbo.ld_branches b ON b.id = s.branch_id
                      ORDER BY s.created_at DESC, s.id DESC",
@@ -342,11 +457,37 @@ impl MssqlBackend {
         get_session_conn(guard.as_mut().unwrap(), session_id).await
     }
 
+    pub async fn get_session_by_public_id(&self, public_id: &str) -> StoreResult<DrawSessionRecord> {
+        let mut guard = self.get_client().await?;
+        let client = guard.as_mut().unwrap();
+        let trimmed = public_id.trim();
+        let row = client
+            .query(
+                "SELECT s.id, s.name, s.branch_id, b.name, s.cutoff_date, s.years_per_bonus_ticket,
+                        s.max_tickets_per_person, s.min_months_eligible, s.status, s.mc_pin,
+                        s.excel_filename, s.imported_at, s.pool_hash, s.total_participants,
+                        s.total_tickets, s.exclude_maternity_remote, s.locked_at, s.locked_by,
+                        s.created_at, s.updated_at, s.public_id
+                 FROM dbo.ld_draw_sessions s
+                 INNER JOIN dbo.ld_branches b ON b.id = s.branch_id
+                 WHERE LOWER(s.public_id) = LOWER(@P1)",
+                &[&trimmed],
+            )
+            .await
+            .map_err(map_err)?
+            .into_row()
+            .await
+            .map_err(map_err)?
+            .ok_or_else(|| StoreError::NotFound(format!("Session '{trimmed}' not found.")))?;
+        Ok(map_session(&row))
+    }
+
     pub async fn create_session(&self, input: &NewDrawSession<'_>) -> StoreResult<DrawSessionRecord> {
         let mut guard = self.get_client().await?;
         let client = guard.as_mut().unwrap();
         let branch = ensure_branch_conn(client, input.branch_name.trim()).await?;
         let now = now_14();
+        let public_id = input.public_id.trim();
         let name = input.name.trim();
         let years = input.years_per_bonus_ticket as i32;
         let max_t: Option<i32> = input.max_tickets_per_person.map(|v| v as i32);
@@ -354,12 +495,12 @@ impl MssqlBackend {
         let row = client
             .query(
                 "INSERT INTO dbo.ld_draw_sessions (
-                    name, branch_id, cutoff_date, years_per_bonus_ticket, max_tickets_per_person,
+                    public_id, name, branch_id, cutoff_date, years_per_bonus_ticket, max_tickets_per_person,
                     min_months_eligible, status, mc_pin, total_participants, total_tickets,
                     created_at, updated_at
                 ) OUTPUT INSERTED.id
-                VALUES (@P1, @P2, @P3, @P4, @P5, @P6, 'DRAFT', @P7, 0, 0, @P8, @P8)",
-                &[&name, &branch.id, &input.cutoff_date, &years, &max_t, &min_m, &input.mc_pin, &now.as_str()],
+                VALUES (@P1, @P2, @P3, @P4, @P5, @P6, @P7, 'DRAFT', @P8, 0, 0, @P9, @P9)",
+                &[&public_id, &name, &branch.id, &input.cutoff_date, &years, &max_t, &min_m, &input.mc_pin, &now.as_str()],
             )
             .await
             .map_err(map_err)?
@@ -1076,7 +1217,7 @@ impl MssqlBackend {
                                 remaining_tickets_count, prev_round_hash, server_seed_hash, server_seed,
                                 client_seed, nonce_counter, result_hash, winning_ticket_index, winning_ticket_no,
                                 winner_participant_id, winner_employee_code, winner_full_name, winner_chinese_name,
-                                winner_department_name, triggered_by, drawn_at, void_reason, created_at
+                                winner_department_name, winner_is_business_trip, triggered_by, drawn_at, void_reason, created_at
                          FROM dbo.ld_rounds WHERE session_id = @P1 AND round_no = @P2",
                         &[&u.session_id, &rn],
                     )
@@ -1140,7 +1281,7 @@ impl MssqlBackend {
                                 remaining_tickets_count, prev_round_hash, server_seed_hash, server_seed,
                                 client_seed, nonce_counter, result_hash, winning_ticket_index, winning_ticket_no,
                                 winner_participant_id, winner_employee_code, winner_full_name, winner_chinese_name,
-                                winner_department_name, triggered_by, drawn_at, void_reason, created_at
+                                winner_department_name, winner_is_business_trip, triggered_by, drawn_at, void_reason, created_at
                          FROM dbo.ld_rounds WHERE session_id = @P1 AND round_no = @P2",
                         &[&session_id, &rn],
                     )
@@ -1157,6 +1298,18 @@ impl MssqlBackend {
                 Err(err)
             }
         }
+    }
+}
+
+fn map_user(r: &Row) -> UserRecord {
+    UserRecord {
+        id: r.get::<i64, _>(0).unwrap_or(0),
+        username: r.get::<&str, _>(1).unwrap_or("").to_string(),
+        password_hash: r.get::<&str, _>(2).unwrap_or("").to_string(),
+        role: r.get::<&str, _>(3).unwrap_or("admin").to_string(),
+        branch_id: r.get::<i64, _>(4),
+        branch_name: r.get::<&str, _>(5).map(str::to_string),
+        created_at: r.get::<&str, _>(6).unwrap_or("").to_string(),
     }
 }
 
@@ -1198,6 +1351,35 @@ async fn ensure_branch_conn(client: &mut MssqlClient, name: &str) -> StoreResult
     })
 }
 
+async fn backfill_missing_public_ids_mssql(client: &mut MssqlClient) -> StoreResult<()> {
+    let rows = client
+        .simple_query(
+            "SELECT id FROM dbo.ld_draw_sessions WHERE public_id IS NULL OR LTRIM(RTRIM(public_id)) = ''",
+        )
+        .await
+        .map_err(map_err)?
+        .into_first_result()
+        .await
+        .map_err(map_err)?;
+    let ids: Vec<i64> = rows
+        .into_iter()
+        .map(|r| r.get::<i64, _>(0).unwrap_or(0))
+        .filter(|&id| id > 0)
+        .collect();
+    for id in ids {
+        let uuid = ld_core::generate_uuid_v4();
+        client
+            .execute(
+                "UPDATE dbo.ld_draw_sessions SET public_id = @P1 WHERE id = @P2",
+                &[&uuid.as_str(), &id],
+            )
+            .await
+            .map_err(map_err)?;
+    }
+
+    Ok(())
+}
+
 async fn get_session_conn(client: &mut MssqlClient, session_id: i64) -> StoreResult<DrawSessionRecord> {
     let row = client
         .query(
@@ -1205,7 +1387,7 @@ async fn get_session_conn(client: &mut MssqlClient, session_id: i64) -> StoreRes
                     s.max_tickets_per_person, s.min_months_eligible, s.status, s.mc_pin,
                     s.excel_filename, s.imported_at, s.pool_hash, s.total_participants,
                     s.total_tickets, s.exclude_maternity_remote, s.locked_at, s.locked_by,
-                    s.created_at, s.updated_at
+                    s.created_at, s.updated_at, s.public_id
              FROM dbo.ld_draw_sessions s
              INNER JOIN dbo.ld_branches b ON b.id = s.branch_id
              WHERE s.id = @P1",
@@ -1223,6 +1405,7 @@ async fn get_session_conn(client: &mut MssqlClient, session_id: i64) -> StoreRes
 fn map_session(r: &Row) -> DrawSessionRecord {
     DrawSessionRecord {
         id: r.get::<i64, _>(0).unwrap_or(0),
+        public_id: r.get::<&str, _>(20).unwrap_or("").to_string(),
         name: r.get::<&str, _>(1).unwrap_or("").to_string(),
         branch_id: r.get::<i64, _>(2).unwrap_or(0),
         branch_name: r.get::<&str, _>(3).unwrap_or("").to_string(),

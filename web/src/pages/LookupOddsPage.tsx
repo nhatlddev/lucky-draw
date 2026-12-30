@@ -1,43 +1,72 @@
 import React, { useEffect, useState } from 'react';
-import { Alert, Button, Card, Col, Input, Row, Select, Space, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Col, Input, Row, Skeleton, Space, Tag, Typography } from 'antd';
 import { SearchOutlined, TrophyOutlined } from '@ant-design/icons';
-import { api, formatTicketNumbers, formatYyyyMmDd } from '../api';
+import { api, formatTicketNumbers } from '../api';
 import { getSessionStatusMeta, LanguageSelect, useI18n } from '../i18n';
 import type { LookupResult, PublicSession } from '../types';
 
 interface LookupOddsPageProps {
+  initialSessionKey: string | null;
   onNavigate: (path: string) => void;
 }
 
-export const LookupOddsPage: React.FC<LookupOddsPageProps> = ({ onNavigate }) => {
+export const LookupOddsPage: React.FC<LookupOddsPageProps> = ({ initialSessionKey, onNavigate }) => {
   const { locale, t } = useI18n();
   const statusMeta = getSessionStatusMeta(locale);
-  const [sessions, setSessions] = useState<PublicSession[]>([]);
-  const [sessionId, setSessionId] = useState<number | null>(null);
+  const [session, setSession] = useState<PublicSession | null>(null);
+  const [sessionLoading, setSessionLoading] = useState(true);
   const [code, setCode] = useState('');
   const [result, setResult] = useState<LookupResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
-    api.publicSessions().then((list) => {
-      setSessions(list);
-      const preferred = list.find((s) => s.status === 'RUNNING' || s.status === 'LOCKED') ?? list[0];
-      if (preferred) {
-        setSessionId(preferred.id);
+    let active = true;
+    setSessionLoading(true);
+    setResult(null);
+    setError('');
+
+    const load = async () => {
+      try {
+        if (initialSessionKey) {
+          const single = await api.publicSession(initialSessionKey);
+          if (active) {
+            setSession(single);
+          }
+        } else {
+          const list = await api.publicSessions();
+          const preferred = list.find((s) => s.status === 'RUNNING' || s.status === 'LOCKED') ?? list[0] ?? null;
+          if (active) {
+            setSession(preferred);
+          }
+        }
+      } catch (err) {
+        if (active) {
+          setSession(null);
+          setError(err instanceof Error ? err.message : t('loadSessionFail'));
+        }
+      } finally {
+        if (active) {
+          setSessionLoading(false);
+        }
       }
-    }).catch(() => undefined);
-  }, []);
+    };
+
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [initialSessionKey, t]);
 
   const handleLookup = async () => {
-    if (!sessionId || !code.trim()) {
+    if (!session || !code.trim()) {
       return;
     }
 
     setLoading(true);
     setError('');
     try {
-      setResult(await api.publicLookup(sessionId, code.trim()));
+      setResult(await api.publicLookup(session.public_id, code.trim()));
     } catch (err) {
       setError(err instanceof Error ? err.message : t('lookupFail'));
     } finally {
@@ -54,7 +83,14 @@ export const LookupOddsPage: React.FC<LookupOddsPageProps> = ({ onNavigate }) =>
         </div>
         <Space>
           <LanguageSelect />
-          <Button type="text" href="/stage" target="_blank" rel="noopener noreferrer">{t('stage')}</Button>
+          <Button
+            type="text"
+            href={session ? `/stage/${session.public_id}` : '/stage'}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {t('stage')}
+          </Button>
           <Button type="text" onClick={() => onNavigate('/login')}>{t('admin')}</Button>
         </Space>
       </header>
@@ -65,40 +101,49 @@ export const LookupOddsPage: React.FC<LookupOddsPageProps> = ({ onNavigate }) =>
           <Typography.Title level={3} style={{ marginTop: 0, color: '#c01e26' }}>
             {t('lookupHeading')}
           </Typography.Title>
-          <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 18 }}>
+          <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 14 }}>
             {t('lookupSubheading')}
           </Typography.Text>
 
-          <Space direction="vertical" size={12} style={{ width: '100%' }}>
-            <Select
-              size="large"
-              style={{ width: '100%' }}
-              value={sessionId ?? undefined}
-              onChange={(v) => {
-                setSessionId(v);
-                setResult(null);
-              }}
-              placeholder={t('lookupSessionPlaceholder')}
-              options={sessions.map((s) => ({
-                value: s.id,
-                label: `${s.name} (${s.branch_name})`,
-              }))}
-            />
-            <div className="ld-lookup-search">
-              <Input
-                size="large"
-                className="ld-mono"
-                prefix={<SearchOutlined />}
-                placeholder={t('lookupCodePlaceholder')}
-                value={code}
-                onChange={(e) => setCode(e.target.value)}
-                onPressEnter={() => void handleLookup()}
-              />
-              <Button type="primary" size="large" loading={loading} onClick={() => void handleLookup()}>
-                {t('lookupBtn')}
-              </Button>
+          {sessionLoading ? (
+            <Skeleton active paragraph={{ rows: 1 }} title={false} style={{ marginBottom: 14 }} />
+          ) : session ? (
+            <div className="ld-lookup-session-strip">
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 12, color: '#6e594d', fontWeight: 500 }}>{session.branch_name}</div>
+                <div style={{ fontSize: 15, fontWeight: 700, color: '#2c1810', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {session.name}
+                </div>
+              </div>
+              <Tag color={(statusMeta[session.status] ?? { color: 'default' }).color} style={{ marginInlineEnd: 0, flexShrink: 0 }}>
+                {(statusMeta[session.status] ?? { label: session.status }).label}
+              </Tag>
             </div>
-          </Space>
+          ) : (
+            <Alert type="info" showIcon message={t('lookupNoSession')} style={{ marginBottom: 14 }} />
+          )}
+
+          <div className="ld-lookup-search">
+            <Input
+              size="large"
+              className="ld-mono"
+              prefix={<SearchOutlined />}
+              placeholder={t('lookupCodePlaceholder')}
+              value={code}
+              disabled={!session}
+              onChange={(e) => setCode(e.target.value)}
+              onPressEnter={() => void handleLookup()}
+            />
+            <Button
+              type="primary"
+              size="large"
+              disabled={!session || !code.trim()}
+              loading={loading}
+              onClick={() => void handleLookup()}
+            >
+              {t('lookupBtn')}
+            </Button>
+          </div>
 
           {error && <Alert type="error" message={error} showIcon style={{ marginTop: 16 }} />}
 
@@ -194,8 +239,8 @@ export const LookupOddsPage: React.FC<LookupOddsPageProps> = ({ onNavigate }) =>
                     </Col>
                     <Col xs={12} sm={6}>
                       <div className="ld-stat-tile">
-                        <div className="ld-stat-label">{t('lookupHireDate')}</div>
-                        <div className="ld-mono" style={{ fontWeight: 700 }}>{formatYyyyMmDd(result.participant.hire_date)}</div>
+                        <div className="ld-stat-label">{t('colDept')}</div>
+                        <div style={{ fontWeight: 700, wordBreak: 'break-word' }}>{result.participant.department_name || '—'}</div>
                       </div>
                     </Col>
                     <Col xs={12} sm={6}>

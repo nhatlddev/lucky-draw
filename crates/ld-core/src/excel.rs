@@ -8,8 +8,33 @@ use chrono::{Duration, NaiveDate};
 use rust_xlsxwriter::{Color, Format, FormatAlign, Workbook};
 
 use crate::constants::MAX_EXCEL_HEADER_SCAN_ROWS;
-use crate::crypto::{format_dd_mm_yyyy, normalize_to_yyyy_mm_dd};
+use crate::crypto::normalize_to_yyyy_mm_dd;
 use crate::model::{ExportParticipantRow, ExportRoundRow, ParsedEmployeeRow, ParsedExcelResult};
+
+fn strip_vietnamese_diacritics(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.to_lowercase().chars() {
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            continue;
+        }
+
+        let mapped = match ch {
+            'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
+            | 'ặ' | 'ẳ' | 'ẵ' => 'a',
+            'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => 'e',
+            'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => 'i',
+            'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ợ' | 'ở' | 'ỡ' => 'o',
+            'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
+            'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+            'đ' => 'd',
+            other => other,
+        };
+        out.push(mapped);
+    }
+
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 fn normalize_header(val: &str) -> String {
     val.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
@@ -74,10 +99,30 @@ fn parse_flag_cell(cell: &Data) -> bool {
         Data::Bool(b) => *b,
         Data::Int(i) => *i != 0,
         Data::Float(f) => f.is_finite() && *f != 0.0,
-        Data::String(s) => matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "x" | "1" | "yes" | "y" | "true" | "có" | "co" | "✓" | "v" | "是"
-        ),
+        Data::String(s) => {
+            let raw = s.trim().to_lowercase();
+            let stripped = strip_vietnamese_diacritics(s);
+            matches!(
+                stripped.as_str(),
+                "x" | "1"
+                    | "yes"
+                    | "y"
+                    | "true"
+                    | "co"
+                    | "v"
+                    | "ct"
+                    | "cong tac"
+                    | "di cong tac"
+                    | "dang cong tac"
+                    | "thai san"
+                    | "nghi thai san"
+                    | "o xa"
+                    | "tu xa"
+            ) || matches!(
+                raw.as_str(),
+                "×" | "✕" | "✖" | "ｘ" | "✓" | "✔" | "☑" | "是" | "出差" | "產假" | "産假" | "遠端" | "駐外"
+            )
+        }
         _ => false,
     }
 }
@@ -153,50 +198,96 @@ pub fn parse_employee_excel(bytes: &[u8]) -> Result<ParsedExcelResult, String> {
 
     for (r_idx, row) in range.rows().take(MAX_EXCEL_HEADER_SCAN_ROWS).enumerate() {
         let found_code = row.iter().position(|cell| {
-            let h = normalize_header(&cell_to_trimmed_string(cell));
+            let h = strip_vietnamese_diacritics(&cell_to_trimmed_string(cell));
             matches!(
                 h.as_str(),
-                "msnv" | "mã nv" | "ma nv" | "employee code" | "employeecode" | "employee_code" | "mã nhân viên"
+                "msnv" | "ma nv" | "employee code" | "employeecode" | "employee_code" | "ma nhan vien"
             )
         });
         if let Some(c_idx) = found_code {
             header_row = Some(r_idx);
             code_col = Some(c_idx);
             dept_col = row.iter().position(|cell| {
-                let h = normalize_header(&cell_to_trimmed_string(cell));
-                h.contains("bộ phận") || h.contains("bo phan") || h.contains("phòng ban") || h.contains("department")
+                let raw = normalize_header(&cell_to_trimmed_string(cell));
+                let h = strip_vietnamese_diacritics(&raw);
+                h.contains("bo phan")
+                    || h.contains("phong ban")
+                    || h.contains("phong")
+                    || h.contains("don vi")
+                    || h.contains("department")
+                    || h.contains("dept")
+                    || h.contains("xuong")
+                    || raw.contains("部門")
+                    || raw.contains("單位")
+                    || raw.contains("組別")
+                    || matches!(h.as_str(), "bp" | "b.p" | "to")
             });
             name_col = row.iter().position(|cell| {
-                let h = normalize_header(&cell_to_trimmed_string(cell));
-                h.contains("họ tên") || h.contains("họ và tên") || h.contains("ho ten") || h.contains("full name") || h.contains("fullname")
+                let h = strip_vietnamese_diacritics(&cell_to_trimmed_string(cell));
+                h.contains("ho ten") || h.contains("ho va ten") || h.contains("full name") || h.contains("fullname")
             });
             hire_date_col = row.iter().position(|cell| {
-                let h = normalize_header(&cell_to_trimmed_string(cell));
-                h.contains("nhận việc") || h.contains("nhan viec") || h.contains("hire date") || h.contains("hiredate") || h.contains("hire_date") || h.contains("vào làm")
+                let h = strip_vietnamese_diacritics(&cell_to_trimmed_string(cell));
+                h.contains("nhan viec") || h.contains("hire date") || h.contains("hiredate") || h.contains("hire_date") || h.contains("vao lam")
             });
             ticket_col = row.iter().position(|cell| {
-                let h = normalize_header(&cell_to_trimmed_string(cell));
-                h.contains("số phiếu")
-                    || h.contains("so phieu")
-                    || h.contains("phiếu")
+                let raw = normalize_header(&cell_to_trimmed_string(cell));
+                let h = strip_vietnamese_diacritics(&raw);
+                h.contains("so phieu")
                     || h.contains("phieu")
                     || h.contains("ticket")
-                    || h.contains("籤數")
-                    || h.contains("張數")
-                    || h.contains("票數")
+                    || raw.contains("籤數")
+                    || raw.contains("張數")
+                    || raw.contains("票數")
             });
             business_trip_col = row.iter().position(|cell| {
-                let h = normalize_header(&cell_to_trimmed_string(cell));
-                h.contains("công tác") || h.contains("cong tac") || h.contains("business trip") || h.contains("出差")
+                let raw = normalize_header(&cell_to_trimmed_string(cell));
+                let h = strip_vietnamese_diacritics(&raw);
+                h.contains("cong tac")
+                    || h.contains("business trip")
+                    || h.contains("c.tac")
+                    || h.contains("c. tac")
+                    || h == "ct"
+                    || h.contains("di ct")
+                    || raw.contains("出差")
             });
             maternity_col = row.iter().position(|cell| {
-                let h = normalize_header(&cell_to_trimmed_string(cell));
-                h.contains("thai sản") || h.contains("thai san") || h.contains("maternity") || h.contains("產假")
+                let raw = normalize_header(&cell_to_trimmed_string(cell));
+                let h = strip_vietnamese_diacritics(&raw);
+                h.contains("thai san")
+                    || h.contains("maternity")
+                    || h == "ts"
+                    || raw.contains("產假")
+                    || raw.contains("産假")
+                    || raw.contains("育嬰")
             });
             remote_col = row.iter().position(|cell| {
-                let h = normalize_header(&cell_to_trimmed_string(cell));
-                h.contains("ở xa") || h.contains("o xa") || h.contains("remote") || h.contains("遠端") || h.contains("駐外")
+                let raw = normalize_header(&cell_to_trimmed_string(cell));
+                let h = strip_vietnamese_diacritics(&raw);
+                h.contains("o xa")
+                    || h.contains("tu xa")
+                    || h.contains("remote")
+                    || raw.contains("遠端")
+                    || raw.contains("駐外")
+                    || raw.contains("外派")
             });
+            // Column B (index 1) fallback when department header has an unexpected or blank label.
+            if dept_col.is_none() && 1 < row.len() {
+                let col_b = Some(1);
+                let col_b_hdr = strip_vietnamese_diacritics(&cell_to_trimmed_string(&row[1]));
+                let is_taken = col_b == code_col
+                    || col_b == name_col
+                    || col_b == hire_date_col
+                    || col_b == ticket_col
+                    || col_b == business_trip_col
+                    || col_b == maternity_col
+                    || col_b == remote_col;
+                let is_index_col = matches!(col_b_hdr.as_str(), "stt" | "tt" | "no" | "no." | "#");
+                if !is_taken && !is_index_col {
+                    dept_col = col_b;
+                }
+            }
+
             if let Some(nc) = name_col {
                 let next = Some(nc + 1);
                 if nc + 1 < row.len()
@@ -380,7 +471,6 @@ pub fn export_participants_xlsx(
         "Họ tên",
         "Tên tiếng Hoa",
         "Bộ phận",
-        "Ngày nhận việc",
         "Số phiếu",
         "Mã phiếu",
         "Công tác",
@@ -402,8 +492,7 @@ pub fn export_participants_xlsx(
         sheet.write_string(row, 1, p.full_name.as_deref().unwrap_or("")).map_err(|e| e.to_string())?;
         sheet.write_string(row, 2, p.chinese_name.as_deref().unwrap_or("")).map_err(|e| e.to_string())?;
         sheet.write_string(row, 3, p.department_name.as_deref().unwrap_or("")).map_err(|e| e.to_string())?;
-        sheet.write_string(row, 4, format_dd_mm_yyyy(p.hire_date.as_deref())).map_err(|e| e.to_string())?;
-        sheet.write_number(row, 5, f64::from(p.ticket_count)).map_err(|e| e.to_string())?;
+        sheet.write_number(row, 4, f64::from(p.ticket_count)).map_err(|e| e.to_string())?;
         let tickets_str = if !p.ticket_numbers.is_empty() {
             p.ticket_numbers
                 .iter()
@@ -415,21 +504,21 @@ pub fn export_participants_xlsx(
         } else {
             String::new()
         };
-        sheet.write_string(row, 6, tickets_str).map_err(|e| e.to_string())?;
-        sheet.write_string(row, 7, if p.is_business_trip { "X" } else { "" }).map_err(|e| e.to_string())?;
-        sheet.write_string(row, 8, if p.is_maternity_leave { "X" } else { "" }).map_err(|e| e.to_string())?;
-        sheet.write_string(row, 9, if p.is_remote { "X" } else { "" }).map_err(|e| e.to_string())?;
-        sheet.write_string(row, 10, &p.status).map_err(|e| e.to_string())?;
+        sheet.write_string(row, 5, tickets_str).map_err(|e| e.to_string())?;
+        sheet.write_string(row, 6, if p.is_business_trip { "X" } else { "" }).map_err(|e| e.to_string())?;
+        sheet.write_string(row, 7, if p.is_maternity_leave { "X" } else { "" }).map_err(|e| e.to_string())?;
+        sheet.write_string(row, 8, if p.is_remote { "X" } else { "" }).map_err(|e| e.to_string())?;
+        sheet.write_string(row, 9, &p.status).map_err(|e| e.to_string())?;
         if let Some(v) = p.won_round_no {
-            sheet.write_number(row, 11, f64::from(v)).map_err(|e| e.to_string())?;
+            sheet.write_number(row, 10, f64::from(v)).map_err(|e| e.to_string())?;
         }
 
         if let Some(v) = p.won_ticket_no {
-            sheet.write_number(row, 12, f64::from(v)).map_err(|e| e.to_string())?;
+            sheet.write_number(row, 11, f64::from(v)).map_err(|e| e.to_string())?;
         }
     }
 
-    let widths = [14.0, 26.0, 16.0, 22.0, 15.0, 11.0, 26.0, 11.0, 11.0, 10.0, 13.0, 11.0, 11.0];
+    let widths = [14.0, 26.0, 16.0, 22.0, 11.0, 26.0, 11.0, 11.0, 10.0, 13.0, 11.0, 11.0];
     for (col, w) in widths.iter().enumerate() {
         sheet.set_column_width(col as u16, *w).map_err(|e| e.to_string())?;
     }
@@ -616,5 +705,91 @@ mod tests {
         )
         .unwrap();
         assert!(!export.is_empty());
+    }
+
+    #[test]
+    fn parse_column_b_department_fallback_and_book2() {
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.write_string(0, 0, "STT").unwrap();
+        ws.write_string(0, 1, "").unwrap(); // blank header in column B
+        ws.write_string(0, 2, "MSNV").unwrap();
+        ws.write_string(0, 3, "Họ tên").unwrap();
+        ws.write_string(0, 4, "Số phiếu").unwrap();
+
+        ws.write_number(1, 0, 1.0).unwrap();
+        ws.write_string(1, 1, "XƯỞNG A").unwrap();
+        ws.write_string(1, 2, "1001").unwrap();
+        ws.write_string(1, 3, "Nguyen Van A").unwrap();
+        ws.write_number(1, 4, 2.0).unwrap();
+
+        ws.write_number(2, 0, 2.0).unwrap();
+        ws.write_string(2, 1, "").unwrap(); // fill-down from column B
+        ws.write_string(2, 2, "1002").unwrap();
+        ws.write_string(2, 3, "Tran Thi B").unwrap();
+        ws.write_number(2, 4, 1.0).unwrap();
+
+        let bytes = wb.save_to_buffer().unwrap();
+        let parsed = parse_employee_excel(&bytes).unwrap();
+        assert_eq!(parsed.rows.len(), 2);
+        assert_eq!(parsed.rows[0].department_name.as_deref(), Some("XƯỞNG A"));
+        assert_eq!(parsed.rows[1].department_name.as_deref(), Some("XƯỞNG A"));
+
+        let book2_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Book2.xlsx");
+        if book2_path.exists() {
+            let b2_bytes = std::fs::read(&book2_path).unwrap();
+            let b2 = parse_employee_excel(&b2_bytes).unwrap();
+            assert!(b2.rows.len() > 1000);
+            let lu = b2.rows.iter().find(|r| r.employee_code == "11040050").expect("11040050");
+            assert_eq!(lu.department_name.as_deref(), Some("VP TỔNG"));
+            let truc = b2.rows.iter().find(|r| r.employee_code == "20080030").expect("20080030");
+            assert_eq!(truc.department_name.as_deref(), Some("VP TỔNG"));
+            let chau = b2.rows.iter().find(|r| r.employee_code == "09070054").expect("09070054");
+            assert_eq!(chau.department_name.as_deref(), Some("PHÁP VỤ"));
+        }
+    }
+
+    #[test]
+    fn parse_flag_cell_handles_common_marks_and_rejects_falsy() {
+        for truthy in ["x", "X", "×", "ｘ", "✔", "có", "co\u{0301}", "công tác", "出差"] {
+            assert!(
+                parse_flag_cell(&Data::String(truthy.to_string())),
+                "expected truthy for {truthy:?}"
+            );
+        }
+
+        for falsy in ["", "0", "không", "-", "no"] {
+            assert!(
+                !parse_flag_cell(&Data::String(falsy.to_string())),
+                "expected falsy for {falsy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_tien_giang_business_trip_06022043() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../PHIẾU BỐC THĂM Tiền Giang.xlsx");
+        if !path.exists() {
+            return;
+        }
+
+        let bytes = std::fs::read(&path).unwrap();
+        let parsed = parse_employee_excel(&bytes).unwrap();
+        let bt_count = parsed.rows.iter().filter(|r| r.is_business_trip).count();
+        let mat_count = parsed.rows.iter().filter(|r| r.is_maternity_leave).count();
+        let emp = parsed
+            .rows
+            .iter()
+            .find(|r| r.employee_code == "06022043")
+            .expect("06022043 should exist in Tiền Giang Excel");
+        assert_eq!(emp.full_name.as_deref(), Some("Đỗ Quốc Minh"));
+        assert_eq!(emp.department_name.as_deref(), Some("BP. SẢN XUẤT TS"));
+        assert_eq!(emp.ticket_count, 4);
+        assert!(emp.is_business_trip, "expected is_business_trip=true for 06022043, got {emp:?}");
+        assert!(!emp.is_maternity_leave);
+        assert!(!emp.is_remote);
+        assert_eq!(bt_count, 8, "expected 8 business trip rows");
+        assert_eq!(mat_count, 3, "expected 3 maternity leave rows");
     }
 }

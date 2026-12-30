@@ -13,6 +13,7 @@ import {
   message,
   Modal,
   Popconfirm,
+  QRCode,
   Row,
   Select,
   Space,
@@ -40,6 +41,7 @@ import {
   PlusOutlined,
   ReloadOutlined,
   SearchOutlined,
+  TeamOutlined,
   TrophyOutlined,
   UploadOutlined,
 } from '@ant-design/icons';
@@ -47,7 +49,6 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   api,
   formatTicketNumbers,
-  formatYyyyMmDd,
 } from '../api';
 import {
   getParticipantStatusMeta,
@@ -57,21 +58,35 @@ import {
 } from '../i18n';
 import type {
   AdminSession,
+  AdminUser,
   DatabaseInfo,
   ExcelImportResult,
   Participant,
   SimulationResult,
+  UserRole,
 } from '../types';
 
 interface AdminDashboardProps {
   username: string;
+  role: string;
+  branchId: number | null;
+  branchName: string | null;
   database?: DatabaseInfo;
   onLogout: () => void;
   onNavigate: (path: string) => void;
 }
 
-export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, database, onLogout, onNavigate }) => {
+export const AdminDashboard: React.FC<AdminDashboardProps> = ({
+  username,
+  role,
+  branchId,
+  branchName,
+  database,
+  onLogout,
+  onNavigate,
+}) => {
   const { locale, t } = useI18n();
+  const isSuperAdmin = role === 'admin' && !branchId;
   const sessionStatusMeta = useMemo(() => getSessionStatusMeta(locale), [locale]);
   const participantStatusMeta = useMemo(() => getParticipantStatusMeta(locale), [locale]);
   const qc = useQueryClient();
@@ -111,9 +126,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
   // Share MC PIN modal
   const [pinModalOpen, setPinModalOpen] = useState(false);
 
+  // User management modal (Super Admin only)
+  const [usersModalOpen, setUsersModalOpen] = useState(false);
+  const [userForm] = Form.useForm();
+  const [userFormRole, setUserFormRole] = useState<UserRole>('branch_admin');
+  const [resetPwdTarget, setResetPwdTarget] = useState<AdminUser | null>(null);
+  const [resetPwdValue, setResetPwdValue] = useState('');
+
   const branchesQuery = useQuery({
     queryKey: ['admin-branches'],
     queryFn: api.adminBranches,
+  });
+
+  const usersQuery = useQuery({
+    queryKey: ['admin-users'],
+    queryFn: api.adminUsers,
+    enabled: isSuperAdmin && usersModalOpen,
   });
 
   const sessionsQuery = useQuery({
@@ -254,10 +282,70 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
     setEditingSession(null);
     sessionForm.setFieldsValue({
       name: '',
-      branch_name: '',
+      branch_name: isSuperAdmin ? '' : (branchName ?? ''),
       source_session_id: undefined,
     });
     setSessionModalOpen(true);
+  };
+
+  const handleCreateUser = async () => {
+    const values = await userForm.validateFields();
+    const roleVal: UserRole = values.role;
+    if (roleVal === 'branch_admin' && !values.branch_id) {
+      message.warning(t('userBranchRequired'));
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const created = await api.adminCreateUser({
+        username: values.username.trim(),
+        password: values.password,
+        role: roleVal,
+        branch_id: roleVal === 'branch_admin' ? Number(values.branch_id) : null,
+      });
+      userForm.resetFields();
+      userForm.setFieldsValue({ role: 'branch_admin' });
+      setUserFormRole('branch_admin');
+      await qc.invalidateQueries({ queryKey: ['admin-users'] });
+      message.success(t('userCreated', { name: created.username }));
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : t('userCreateFail'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetUserPwd = async () => {
+    if (!resetPwdTarget || resetPwdValue.length < 6) {
+      message.warning(t('userResetPwdPlaceholder'));
+      return;
+    }
+
+    setBusy(true);
+    try {
+      await api.adminResetUserPassword(resetPwdTarget.id, resetPwdValue);
+      setResetPwdTarget(null);
+      setResetPwdValue('');
+      message.success(t('userPwdUpdated'));
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : t('updateFail'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteUser = async (target: AdminUser) => {
+    setBusy(true);
+    try {
+      await api.adminDeleteUser(target.id);
+      await qc.invalidateQueries({ queryKey: ['admin-users'] });
+      message.success(t('userDeleted'));
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : t('deleteFail'));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const openEditModal = (s: AdminSession) => {
@@ -474,8 +562,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
   };
 
   const pData = participantsQuery.data;
-  const mcUrl = selectedSession ? `${window.location.origin}/mc/${selectedSession.id}` : '';
-  const stageUrl = selectedSession ? `${window.location.origin}/stage/${selectedSession.id}` : '';
+  const mcUrl = selectedSession ? `${window.location.origin}/mc/${selectedSession.public_id}` : '';
+  const stageUrl = selectedSession ? `${window.location.origin}/stage/${selectedSession.public_id}` : '';
+  const lookupUrl = selectedSession ? `${window.location.origin}/lookup/${selectedSession.public_id}` : '';
   const numLocale = locale === 'zh-TW' ? 'zh-TW' : 'vi-VN';
 
   return (
@@ -486,13 +575,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
           <span>{t('appTitle')}</span>
         </div>
         <Space wrap size="small">
-          <Button type="text" icon={<DesktopOutlined />} href="/stage" target="_blank" rel="noopener noreferrer">
+          <Button
+            type="text"
+            icon={<DesktopOutlined />}
+            href={selectedSession ? `/stage/${selectedSession.public_id}` : '/stage'}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
             {t('stage')}
           </Button>
-          <Button type="text" icon={<MobileOutlined />} href="/mc" target="_blank" rel="noopener noreferrer">
+          <Button
+            type="text"
+            icon={<MobileOutlined />}
+            href={selectedSession ? `/mc/${selectedSession.public_id}` : '/mc'}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
             {t('mc')}
           </Button>
-          <Button type="text" icon={<SearchOutlined />} href="/lookup" target="_blank" rel="noopener noreferrer">
+          <Button
+            type="text"
+            icon={<SearchOutlined />}
+            href={selectedSession ? `/lookup/${selectedSession.public_id}` : '/lookup'}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
             {t('lookup')}
           </Button>
           <LanguageSelect />
@@ -510,7 +617,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
               DB: {database.backend.toUpperCase()}
             </Tag>
           )}
-          <Tag color="gold" style={{ marginInlineEnd: 0 }}>{username}</Tag>
+          <Tag color={isSuperAdmin ? 'gold' : 'blue'} style={{ marginInlineEnd: 0 }}>
+            {username} · {isSuperAdmin ? t('roleSuperAdmin') : (branchName ?? t('roleBranchAdmin'))}
+          </Tag>
           <Button type="text" icon={<LogoutOutlined />} onClick={onLogout}>
             {t('logout')}
           </Button>
@@ -524,20 +633,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
               {t('adminHeading')}
             </Typography.Title>
             <Typography.Text type="secondary">
-              {t('adminSubheading')}
+              {isSuperAdmin
+                ? t('adminSubheading')
+                : t('branchScopeHint', { branch: branchName ?? '—' })}
             </Typography.Text>
           </div>
           <Space wrap>
-            <Button
-              icon={<ApartmentOutlined />}
-              size="large"
-              onClick={() => {
-                setNewBranchName('');
-                setBranchModalOpen(true);
-              }}
-            >
-              {t('createBranchBtn')}
-            </Button>
+            {isSuperAdmin && (
+              <>
+                <Button
+                  icon={<TeamOutlined />}
+                  size="large"
+                  onClick={() => {
+                    userForm.setFieldsValue({ username: '', password: '', role: 'branch_admin', branch_id: undefined });
+                    setUserFormRole('branch_admin');
+                    setUsersModalOpen(true);
+                  }}
+                >
+                  {t('manageUsersBtn')}
+                </Button>
+                <Button
+                  icon={<ApartmentOutlined />}
+                  size="large"
+                  onClick={() => {
+                    setNewBranchName('');
+                    setBranchModalOpen(true);
+                  }}
+                >
+                  {t('createBranchBtn')}
+                </Button>
+              </>
+            )}
             <Button type="primary" icon={<PlusOutlined />} size="large" onClick={openCreateModal}>
               {t('createSessionBtn')}
             </Button>
@@ -553,14 +679,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
                 <Button type="text" size="small" icon={<ReloadOutlined />} onClick={() => void refreshAll()} />
               </div>
 
-              <Select
-                allowClear
-                placeholder={t('filterByBranch')}
-                style={{ width: '100%', marginBottom: 12 }}
-                value={branchFilter}
-                onChange={(v) => setBranchFilter(v)}
-                options={(branchesQuery.data ?? []).map((b) => ({ label: b.name, value: b.id }))}
-              />
+              {isSuperAdmin && (
+                <Select
+                  allowClear
+                  placeholder={t('filterByBranch')}
+                  style={{ width: '100%', marginBottom: 12 }}
+                  value={branchFilter}
+                  onChange={(v) => setBranchFilter(v)}
+                  options={(branchesQuery.data ?? []).map((b) => ({ label: b.name, value: b.id }))}
+                />
+              )}
 
               {sessions.length === 0 ? (
                 <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('noSessions')} />
@@ -661,7 +789,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
                           <Button
                             type="primary"
                             icon={<MobileOutlined />}
-                            href={`/mc/${selectedSession.id}`}
+                            href={`/mc/${selectedSession.public_id}`}
                             target="_blank"
                             rel="noopener noreferrer"
                           >
@@ -669,7 +797,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
                           </Button>
                           <Button
                             icon={<DesktopOutlined />}
-                            href={`/stage/${selectedSession.id}`}
+                            href={`/stage/${selectedSession.public_id}`}
                             target="_blank"
                             rel="noopener noreferrer"
                           >
@@ -898,7 +1026,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
                         ),
                       },
                       { title: t('colDept'), dataIndex: 'department_name', render: (v: string | null) => v || '—' },
-                      { title: t('colHireDate'), dataIndex: 'hire_date', className: 'ld-mono', render: (v: string | null) => formatYyyyMmDd(v), width: 110 },
                       { title: t('colTickets'), dataIndex: 'ticket_count', width: 70, render: (v: number) => <b>{v}</b> },
                       {
                         title: t('colTicketNumbers'),
@@ -1027,7 +1154,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
             name="branch_name"
             rules={[{ required: true, message: t('sessionBranchRequired') }]}
           >
-            <AutoComplete options={branchOptions} placeholder={t('sessionBranchPlaceholder')} filterOption />
+            {isSuperAdmin ? (
+              <AutoComplete options={branchOptions} placeholder={t('sessionBranchPlaceholder')} filterOption />
+            ) : (
+              <Input disabled />
+            )}
           </Form.Item>
           {!editingSession && (
             <Form.Item label={t('sourceSessionLabel')} name="source_session_id">
@@ -1071,14 +1202,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
         <Space direction="vertical" size={14} style={{ width: '100%' }}>
           <div>
             <div style={{ fontWeight: 500, marginBottom: 6 }}>{t('importBranchLabel')}</div>
-            <AutoComplete
-              style={{ width: '100%' }}
-              options={branchOptions}
-              value={importBranchName}
-              onChange={(v) => setImportBranchName(v)}
-              placeholder={t('sessionBranchPlaceholder')}
-              filterOption
-            />
+            {isSuperAdmin ? (
+              <AutoComplete
+                style={{ width: '100%' }}
+                options={branchOptions}
+                value={importBranchName}
+                onChange={(v) => setImportBranchName(v)}
+                placeholder={t('sessionBranchPlaceholder')}
+                filterOption
+              />
+            ) : (
+              <Input value={branchName ?? importBranchName} disabled />
+            )}
           </div>
 
           <Upload.Dragger
@@ -1107,7 +1242,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
               showIcon
               message={t('importReportSummary', {
                 count: importReport.imported_rows,
-                missing: importReport.missing_hire_date_count,
               })}
               description={
                 importReport.warnings.length > 0 ? (
@@ -1132,6 +1266,45 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
       >
         {selectedSession && (
           <Space direction="vertical" size={14} style={{ width: '100%' }}>
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: 8,
+                padding: 16,
+                borderRadius: 12,
+                border: '1px solid #ebdfd0',
+                background: '#fdfaf5',
+                textAlign: 'center',
+              }}
+            >
+              <div
+                style={{
+                  padding: 8,
+                  borderRadius: 10,
+                  background: '#ffffff',
+                  border: '1px solid #ebdfd0',
+                  lineHeight: 0,
+                }}
+              >
+                <QRCode
+                  value={mcUrl}
+                  size={168}
+                  bordered={false}
+                  color="#2c1810"
+                  bgColor="#ffffff"
+                  errorLevel="M"
+                  type="svg"
+                />
+              </div>
+              <Typography.Text strong style={{ fontSize: 13, color: '#2c1810' }}>
+                {t('mcQrHint')}
+              </Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {selectedSession.name} · {selectedSession.branch_name}
+              </Typography.Text>
+            </div>
             <Descriptions column={1} bordered size="small">
               <Descriptions.Item label={t('pinLabel')}>
                 <Space>
@@ -1154,6 +1327,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
                 <Space wrap>
                   <span className="ld-mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>{stageUrl}</span>
                   <Button size="small" icon={<CopyOutlined />} onClick={() => void copyText(stageUrl, t('ledLinkCopyLabel'))} />
+                </Space>
+              </Descriptions.Item>
+              <Descriptions.Item label={t('lookupLinkLabel')}>
+                <Space wrap>
+                  <span className="ld-mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>{lookupUrl}</span>
+                  <Button size="small" icon={<CopyOutlined />} onClick={() => void copyText(lookupUrl, t('lookupLinkCopyLabel'))} />
                 </Space>
               </Descriptions.Item>
             </Descriptions>
@@ -1200,6 +1379,162 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ username, databa
           />
           {pwdError && <Alert type="error" showIcon message={pwdError} />}
         </Space>
+      </Modal>
+
+      {/* User management modal (Super Admin only) */}
+      <Modal
+        open={usersModalOpen}
+        title={t('usersModalTitle')}
+        width={760}
+        footer={<Button onClick={() => setUsersModalOpen(false)}>{t('close')}</Button>}
+        onCancel={() => setUsersModalOpen(false)}
+      >
+        <Space direction="vertical" size={16} style={{ width: '100%' }}>
+          <div style={{ padding: 14, borderRadius: 12, border: '1px solid #ebdfd0', background: '#fdfaf5' }}>
+            <div style={{ fontWeight: 600, marginBottom: 10 }}>{t('userCreateTitle')}</div>
+            <Form form={userForm} layout="vertical" initialValues={{ role: 'branch_admin' }}>
+              <Row gutter={[10, 0]}>
+                <Col xs={24} sm={12}>
+                  <Form.Item
+                    label={t('usernameLabel')}
+                    name="username"
+                    rules={[{ required: true, min: 3 }]}
+                  >
+                    <Input placeholder="bd_admin" autoComplete="off" />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} sm={12}>
+                  <Form.Item
+                    label={t('passwordLabel')}
+                    name="password"
+                    rules={[{ required: true, min: 6 }]}
+                  >
+                    <Input.Password placeholder="••••••" autoComplete="new-password" />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} sm={10}>
+                  <Form.Item label={t('userRoleLabel')} name="role" rules={[{ required: true }]}>
+                    <Select
+                      onChange={(v: UserRole) => {
+                        setUserFormRole(v);
+                        if (v === 'admin') {
+                          userForm.setFieldValue('branch_id', undefined);
+                        }
+                      }}
+                      options={[
+                        { value: 'branch_admin', label: t('roleBranchAdmin') },
+                        { value: 'admin', label: t('roleSuperAdmin') },
+                      ]}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} sm={10}>
+                  <Form.Item label={t('userBranchLabel')} name="branch_id">
+                    <Select
+                      allowClear
+                      disabled={userFormRole === 'admin'}
+                      placeholder={t('userBranchPlaceholder')}
+                      options={(branchesQuery.data ?? []).map((b) => ({
+                        value: b.id,
+                        label: b.name,
+                      }))}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} sm={4} style={{ display: 'flex', alignItems: 'flex-end' }}>
+                  <Form.Item style={{ width: '100%' }}>
+                    <Button type="primary" block loading={busy} onClick={() => void handleCreateUser()}>
+                      {t('add')}
+                    </Button>
+                  </Form.Item>
+                </Col>
+              </Row>
+            </Form>
+          </div>
+
+          <Table<AdminUser>
+            size="small"
+            rowKey="id"
+            pagination={false}
+            loading={usersQuery.isLoading}
+            scroll={{ x: 560 }}
+            dataSource={usersQuery.data ?? []}
+            columns={[
+              { title: t('usernameLabel'), dataIndex: 'username', className: 'ld-mono' },
+              {
+                title: t('userRoleLabel'),
+                dataIndex: 'role',
+                width: 140,
+                render: (r: string, u) => {
+                  const isSup = r === 'admin' && !u.branch_id;
+                  return (
+                    <Tag color={isSup ? 'gold' : 'blue'}>
+                      {isSup ? t('roleSuperAdmin') : t('roleBranchAdmin')}
+                    </Tag>
+                  );
+                },
+              },
+              {
+                title: t('userBranchLabel'),
+                dataIndex: 'branch_name',
+                render: (v: string | null, u) =>
+                  u.role === 'admin' && !u.branch_id ? t('userAllBranches') : (v || '—'),
+              },
+              {
+                title: '',
+                key: 'actions',
+                width: 170,
+                render: (_, u) => (
+                  <Space size={6}>
+                    <Button
+                      size="small"
+                      onClick={() => {
+                        setResetPwdTarget(u);
+                        setResetPwdValue('');
+                      }}
+                    >
+                      {t('userResetPwdBtn')}
+                    </Button>
+                    <Popconfirm
+                      title={t('userDeleteConfirm', { name: u.username })}
+                      okText={t('delete')}
+                      cancelText={t('cancel')}
+                      onConfirm={() => void handleDeleteUser(u)}
+                    >
+                      <Button size="small" danger disabled={u.username === username || busy}>
+                        {t('delete')}
+                      </Button>
+                    </Popconfirm>
+                  </Space>
+                ),
+              },
+            ]}
+          />
+        </Space>
+      </Modal>
+
+      {/* Reset user password modal */}
+      <Modal
+        centered
+        open={resetPwdTarget !== null}
+        title={resetPwdTarget ? t('userResetPwdTitle', { name: resetPwdTarget.username }) : ''}
+        okText={t('save')}
+        cancelText={t('cancel')}
+        confirmLoading={busy}
+        onOk={() => void handleResetUserPwd()}
+        onCancel={() => {
+          setResetPwdTarget(null);
+          setResetPwdValue('');
+        }}
+      >
+        <Input.Password
+          autoFocus
+          size="large"
+          placeholder={t('userResetPwdPlaceholder')}
+          value={resetPwdValue}
+          onChange={(e) => setResetPwdValue(e.target.value)}
+          onPressEnter={() => void handleResetUserPwd()}
+        />
       </Modal>
     </div>
   );

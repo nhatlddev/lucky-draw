@@ -30,6 +30,7 @@ pub fn build_router(state: AppState) -> Router {
         // Public
         .route("/public/branches", get(handlers::public_branches))
         .route("/public/sessions", get(handlers::public_sessions))
+        .route("/public/sessions/{id}", get(handlers::public_session))
         .route("/public/sessions/{id}/stage", get(handlers::public_stage))
         .route("/public/sessions/{id}/events", get(handlers::public_events))
         .route("/public/sessions/{id}/verify", get(handlers::public_verify))
@@ -43,6 +44,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mc/sessions/{id}/rounds/{round_no}/void-absent", post(handlers::mc_void_round))
         // Admin
         .route("/admin/system", get(handlers::admin_system))
+        .route("/admin/users", get(handlers::admin_list_users))
+        .route("/admin/users", post(handlers::admin_create_user))
+        .route("/admin/users/{id}/password", post(handlers::admin_reset_user_password))
+        .route("/admin/users/{id}/delete", post(handlers::admin_delete_user))
         .route("/admin/branches", get(handlers::admin_list_branches))
         .route("/admin/branches", post(handlers::admin_create_branch))
         .route("/admin/sessions", get(handlers::admin_list_sessions))

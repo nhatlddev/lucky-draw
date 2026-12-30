@@ -42,7 +42,53 @@ pub async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<Auth
         .ok_or_else(|| ApiError::unauthorized("UNAUTHORIZED", "Session has expired."))
 }
 
-/// Authorizes an MC call either via an authenticated Admin session OR a matching `X-MC-Pin` header.
+pub async fn require_super_admin(state: &AppState, headers: &HeaderMap) -> Result<AuthSessionRecord, ApiError> {
+    let admin = require_admin(state, headers).await?;
+    if !admin.is_super_admin() {
+        return Err(ApiError::forbidden(
+            "SUPER_ADMIN_REQUIRED",
+            "Only super admin can perform this action.",
+        ));
+    }
+
+    Ok(admin)
+}
+
+pub async fn resolve_admin_branch(
+    state: &AppState,
+    admin: &AuthSessionRecord,
+) -> Result<Option<ld_store::BranchRecord>, ApiError> {
+    if admin.is_super_admin() {
+        return Ok(None);
+    }
+
+    let bid = admin.branch_id.ok_or_else(|| {
+        ApiError::forbidden(
+            "BRANCH_ACCESS_DENIED",
+            "Account is not assigned to a branch.",
+        )
+    })?;
+    Ok(Some(state.draw.get_branch(bid).await?))
+}
+
+pub async fn require_session_access(
+    state: &AppState,
+    admin: &AuthSessionRecord,
+    session_id: i64,
+) -> Result<ld_store::DrawSessionRecord, ApiError> {
+    let session = state.draw.get_session(session_id).await?;
+    if !admin.is_super_admin() && admin.branch_id != Some(session.branch_id) {
+        return Err(ApiError::forbidden(
+            "BRANCH_ACCESS_DENIED",
+            "You do not have permission to access this branch.",
+        ));
+    }
+
+    Ok(session)
+}
+
+/// Authorizes an MC call either via an authorized Admin session (super admin or same branch)
+/// OR a matching `X-MC-Pin` header.
 pub async fn require_mc_or_admin(
     state: &AppState,
     headers: &HeaderMap,
@@ -51,7 +97,15 @@ pub async fn require_mc_or_admin(
 ) -> Result<String, ApiError> {
     if let Some(token) = extract_token(headers) {
         if let Some(admin) = state.auth.verify_token(&token).await? {
-            return Ok(admin.username);
+            if admin.is_super_admin() {
+                return Ok(admin.username);
+            }
+
+            if let Ok(session) = state.draw.get_session(session_id).await {
+                if admin.branch_id == Some(session.branch_id) {
+                    return Ok(admin.username);
+                }
+            }
         }
     }
 

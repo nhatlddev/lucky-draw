@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Alert, Button, Card, Input, Modal, Popconfirm, Segmented, Select, Space, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Input, Modal, Popconfirm, Segmented, Skeleton, Space, Tag, Typography } from 'antd';
 import {
   KeyOutlined,
   PlayCircleOutlined,
@@ -7,9 +7,9 @@ import {
   StopOutlined,
   UserDeleteOutlined,
 } from '@ant-design/icons';
-import { api, generateClientSeed } from '../api';
-import { LanguageSelect, useI18n } from '../i18n';
-import type { PublicSession, RoundDto, StageState } from '../types';
+import { ApiError, api, generateClientSeed } from '../api';
+import { getSessionStatusMeta, LanguageSelect, useI18n } from '../i18n';
+import type { LiveEvent, PublicSession, RoundDto, StageState } from '../types';
 
 const SPIN_SECS_KEY = 'ld_spin_secs';
 const SPIN_OPTIONS = [3, 5, 8, 10] as const;
@@ -27,22 +27,38 @@ function readInitialSpinSecs(): number {
   return 5;
 }
 
+function isPinRejected(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    if (
+      err.code === 'INVALID_MC_PIN' ||
+      err.code === 'MC_PIN_REQUIRED' ||
+      err.status === 401 ||
+      err.status === 403
+    ) {
+      return true;
+    }
+  }
+
+  return err instanceof Error && err.message.toLowerCase().includes('pin');
+}
+
 interface McRemotePageProps {
-  initialSessionId: number | null;
+  initialSessionKey: string | null;
   isAdmin: boolean;
   onNavigate: (path: string) => void;
 }
 
-export const McRemotePage: React.FC<McRemotePageProps> = ({ initialSessionId, isAdmin, onNavigate }) => {
-  const { t } = useI18n();
-  const [sessions, setSessions] = useState<PublicSession[]>([]);
-  const [sessionId, setSessionId] = useState<number | null>(initialSessionId);
+export const McRemotePage: React.FC<McRemotePageProps> = ({ initialSessionKey, isAdmin, onNavigate }) => {
+  const { locale, t } = useI18n();
+  const statusMeta = getSessionStatusMeta(locale);
+  const [session, setSession] = useState<PublicSession | null>(null);
+  const [sessionLoading, setSessionLoading] = useState(true);
   const [pin, setPin] = useState<string>(() => {
-    if (!initialSessionId) {
+    if (!initialSessionKey) {
       return '';
     }
 
-    return sessionStorage.getItem(`ld_pin_${initialSessionId}`) ?? '';
+    return sessionStorage.getItem(`ld_pin_${initialSessionKey}`) ?? '';
   });
   const [pinInput, setPinInput] = useState(pin);
   const [authorized, setAuthorized] = useState(isAdmin);
@@ -55,65 +71,135 @@ export const McRemotePage: React.FC<McRemotePageProps> = ({ initialSessionId, is
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [confirmStartOpen, setConfirmStartOpen] = useState(false);
 
+  const sessionKey = session?.public_id ?? initialSessionKey;
+
   useEffect(() => {
     setAuthorized(isAdmin || !!pin);
   }, [isAdmin, pin]);
 
   useEffect(() => {
-    api.publicSessions().then((list) => {
-      setSessions(list);
-      if (!sessionId && list.length > 0) {
-        const preferred = list.find((s) => s.status === 'RUNNING' || s.status === 'LOCKED') ?? list[0];
-        setSessionId(preferred.id);
-        const savedPin = sessionStorage.getItem(`ld_pin_${preferred.id}`) ?? '';
-        setPin(savedPin);
-        setPinInput(savedPin);
+    let active = true;
+    setSessionLoading(true);
+    setState(null);
+    setError('');
+
+    const load = async () => {
+      try {
+        let target: PublicSession | null = null;
+        if (initialSessionKey) {
+          target = await api.publicSession(initialSessionKey);
+        } else {
+          const list = await api.publicSessions();
+          target = list.find((s) => s.status === 'RUNNING' || s.status === 'LOCKED') ?? list[0] ?? null;
+        }
+
+        if (!active) {
+          return;
+        }
+
+        setSession(target);
+        if (target) {
+          const savedPin = sessionStorage.getItem(`ld_pin_${target.public_id}`) ?? '';
+          setPin(savedPin);
+          setPinInput(savedPin);
+          setAuthorized(isAdmin || !!savedPin);
+        } else {
+          setPin('');
+          setPinInput('');
+          setAuthorized(isAdmin);
+        }
+      } catch (err) {
+        if (active) {
+          setSession(null);
+          setError(err instanceof Error ? err.message : t('loadSessionFail'));
+        }
+      } finally {
+        if (active) {
+          setSessionLoading(false);
+        }
       }
-    }).catch((err) => setError(err instanceof Error ? err.message : t('loadSessionFail')));
-  }, [sessionId, t]);
+    };
+
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [initialSessionKey, isAdmin, t]);
+
+  const revokeMcPin = useCallback(
+    (reasonMsg: string) => {
+      if (sessionKey) {
+        sessionStorage.removeItem(`ld_pin_${sessionKey}`);
+      }
+
+      setPin('');
+      setPinInput('');
+      setState(null);
+      setSpinEndAt(null);
+      setConfirmStartOpen(false);
+      setAuthorized(false);
+      setError(reasonMsg);
+    },
+    [sessionKey]
+  );
 
   const syncState = useCallback(async () => {
-    if (!sessionId || (!isAdmin && !pin)) {
+    if (!sessionKey || (!isAdmin && !pin)) {
       return;
     }
 
     try {
-      const st = await api.mcState(sessionId, isAdmin ? undefined : pin);
+      const st = await api.mcState(sessionKey, isAdmin ? undefined : pin);
       setState(st);
+      setSession(st.session);
       setAuthorized(true);
       setError('');
       if (st.active_round?.status !== 'SPINNING') {
         setSpinEndAt(null);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : t('connError');
-      setError(msg);
-      if (msg.toLowerCase().includes('pin')) {
-        setAuthorized(false);
+      if (!isAdmin && isPinRejected(err)) {
+        revokeMcPin(t('pinRotatedMsg'));
+        return;
       }
+
+      setError(err instanceof Error ? err.message : t('connError'));
     }
-  }, [sessionId, isAdmin, pin, t]);
+  }, [sessionKey, isAdmin, pin, revokeMcPin, t]);
 
   useEffect(() => {
     void syncState();
   }, [syncState]);
 
   useEffect(() => {
-    if (!sessionId) {
+    if (!sessionKey) {
       return;
     }
 
-    const es = new EventSource(`/api/v1/public/sessions/${sessionId}/events`);
+    const es = new EventSource(`/api/v1/public/sessions/${encodeURIComponent(sessionKey)}/events`);
     es.onopen = () => setSseLive(true);
     es.onerror = () => setSseLive(false);
-    es.addEventListener('stage', () => {
+    es.addEventListener('stage', (ev) => {
+      try {
+        const msg = JSON.parse((ev as MessageEvent).data) as LiveEvent;
+        if (msg.action === 'MC_PIN_ROTATED') {
+          if (!isAdmin) {
+            revokeMcPin(t('pinRotatedMsg'));
+          }
+
+          return;
+        }
+      } catch {
+        // fall through to state sync
+      }
+
       void syncState();
     });
     return () => {
       es.close();
       setSseLive(false);
     };
-  }, [sessionId, syncState]);
+  }, [isAdmin, revokeMcPin, sessionKey, syncState, t]);
 
   const isSpinning = state?.active_round?.status === 'SPINNING';
 
@@ -140,27 +226,16 @@ export const McRemotePage: React.FC<McRemotePageProps> = ({ initialSessionId, is
     }
   };
 
-  const handleSelectSession = (id: number) => {
-    setSessionId(id);
-    const saved = sessionStorage.getItem(`ld_pin_${id}`) ?? '';
-    setPin(saved);
-    setPinInput(saved);
-    setState(null);
-    setSpinEndAt(null);
-    setAuthorized(isAdmin || !!saved);
-    setError('');
-  };
-
   const handleUnlockPin = async () => {
-    if (!sessionId || !pinInput.trim()) {
+    if (!sessionKey || !pinInput.trim()) {
       return;
     }
 
     setBusy(true);
     setError('');
     try {
-      await api.mcVerifyPin(sessionId, pinInput.trim());
-      sessionStorage.setItem(`ld_pin_${sessionId}`, pinInput.trim());
+      await api.mcVerifyPin(sessionKey, pinInput.trim());
+      sessionStorage.setItem(`ld_pin_${sessionKey}`, pinInput.trim());
       setPin(pinInput.trim());
       setAuthorized(true);
     } catch (err) {
@@ -177,6 +252,11 @@ export const McRemotePage: React.FC<McRemotePageProps> = ({ initialSessionId, is
       await fn();
       await syncState();
     } catch (err) {
+      if (!isAdmin && isPinRejected(err)) {
+        revokeMcPin(t('pinRotatedMsg'));
+        return;
+      }
+
       setError(err instanceof Error ? err.message : t('actionFail'));
     } finally {
       setBusy(false);
@@ -197,8 +277,8 @@ export const McRemotePage: React.FC<McRemotePageProps> = ({ initialSessionId, is
       const targetRoundNo =
         round && round.status === 'COMMITTED'
           ? round.round_no
-          : (await api.mcCommit(state.session.id, effectivePin)).round_no;
-      await api.mcStart(state.session.id, targetRoundNo, effectivePin, spinSecs * 1000);
+          : (await api.mcCommit(state.session.public_id, effectivePin)).round_no;
+      await api.mcStart(state.session.public_id, targetRoundNo, effectivePin, spinSecs * 1000);
       const endAt = Date.now() + spinSecs * 1000;
       setNowMs(Date.now());
       setSpinEndAt(endAt);
@@ -223,25 +303,31 @@ export const McRemotePage: React.FC<McRemotePageProps> = ({ initialSessionId, is
       <main className="ld-mc-wrap">
         <Space direction="vertical" size={14} style={{ width: '100%' }}>
           <Card className="ld-card" size="small">
-            <div style={{ fontSize: 12, color: '#6e594d', marginBottom: 6 }}>{t('selectSessionLabel')}</div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <Select
-                style={{ flex: 1 }}
-                value={sessionId ?? undefined}
-                onChange={handleSelectSession}
-                placeholder={t('selectSessionLabel')}
-                options={sessions.map((s) => ({
-                  value: s.id,
-                  label: `${s.name} (${s.branch_name} - ${s.status})`,
-                }))}
-              />
-              <Button icon={<ReloadOutlined />} onClick={() => void syncState()} />
-            </div>
+            {sessionLoading ? (
+              <Skeleton active paragraph={{ rows: 1 }} title={false} />
+            ) : session ? (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 12, color: '#6e594d', fontWeight: 500 }}>{session.branch_name}</div>
+                  <div style={{ fontSize: 15, fontWeight: 700, color: '#2c1810', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {session.name}
+                  </div>
+                </div>
+                <Space size={6} style={{ flexShrink: 0 }}>
+                  <Tag color={(statusMeta[session.status] ?? { color: 'default' }).color} style={{ marginInlineEnd: 0 }}>
+                    {(statusMeta[session.status] ?? { label: session.status }).label}
+                  </Tag>
+                  <Button icon={<ReloadOutlined />} onClick={() => void syncState()} />
+                </Space>
+              </div>
+            ) : (
+              <Alert type="info" showIcon message={t('lookupNoSession')} />
+            )}
           </Card>
 
           {error && <Alert type="error" message={error} closable onClose={() => setError('')} showIcon />}
 
-          {!authorized && sessionId && (
+          {!authorized && sessionKey && (
             <Card className="ld-card" styles={{ body: { padding: 24, textAlign: 'center' } }}>
               <KeyOutlined style={{ fontSize: 28, color: '#cc9326', marginBottom: 8 }} />
               <Typography.Title level={5} style={{ marginTop: 0 }}>{t('enterPinTitle')}</Typography.Title>
@@ -381,7 +467,7 @@ export const McRemotePage: React.FC<McRemotePageProps> = ({ initialSessionId, is
                             cancelText={t('close')}
                             onConfirm={() =>
                               void runAction(() =>
-                                api.mcVoidAbsent(state.session.id, round.round_no, t('absentReason'), effectivePin)
+                                api.mcVoidAbsent(state.session.public_id, round.round_no, t('absentReason'), effectivePin)
                               )
                             }
                           >
@@ -425,7 +511,7 @@ export const McRemotePage: React.FC<McRemotePageProps> = ({ initialSessionId, is
                           loading={busy}
                           onClick={() =>
                             void runAction(async () => {
-                              await api.mcStop(state.session.id, round.round_no, generateClientSeed(), effectivePin);
+                              await api.mcStop(state.session.public_id, round.round_no, generateClientSeed(), effectivePin);
                             })
                           }
                         >

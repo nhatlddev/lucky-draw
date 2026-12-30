@@ -1,16 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Button, Select } from 'antd';
+import { Button, QRCode, Select } from 'antd';
 import { FullscreenExitOutlined, FullscreenOutlined } from '@ant-design/icons';
 import { api } from '../api';
 import type { CandidatePreview, LiveEvent, PublicSession, RoundDto, StageState } from '../types';
 
 interface StageScreenPageProps {
-  initialSessionId: number | null;
+  initialSessionKey: string | null;
 }
 
-export const StageScreenPage: React.FC<StageScreenPageProps> = ({ initialSessionId }) => {
+export const StageScreenPage: React.FC<StageScreenPageProps> = ({ initialSessionKey }) => {
   const [sessions, setSessions] = useState<PublicSession[]>([]);
-  const [sessionId, setSessionId] = useState<number | null>(initialSessionId);
+  const [sessionKey, setSessionKey] = useState<string | null>(initialSessionKey);
   const [state, setState] = useState<StageState | null>(null);
   const [sseLive, setSseLive] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -61,12 +61,12 @@ export const StageScreenPage: React.FC<StageScreenPageProps> = ({ initialSession
   }, []);
 
   const syncState = useCallback(async () => {
-    if (!sessionId) {
+    if (!sessionKey) {
       return;
     }
 
     try {
-      const st = await api.publicStage(sessionId);
+      const st = await api.publicStage(sessionKey);
       setState(st);
       const round = st.active_round;
       if (round && round.status === 'SPINNING') {
@@ -84,11 +84,11 @@ export const StageScreenPage: React.FC<StageScreenPageProps> = ({ initialSession
     } catch {
       // keep last known display state on transient error
     }
-  }, [sessionId, startSlotLoop, stopSlotLoop]);
+  }, [sessionKey, startSlotLoop, stopSlotLoop]);
 
   useEffect(() => {
-    if (initialSessionId) {
-      setSessionId(initialSessionId);
+    if (initialSessionKey) {
+      setSessionKey(initialSessionKey);
       return;
     }
 
@@ -96,26 +96,30 @@ export const StageScreenPage: React.FC<StageScreenPageProps> = ({ initialSession
       setSessions(list);
       const preferred = list.find((s) => s.status === 'RUNNING' || s.status === 'LOCKED') ?? list[0];
       if (preferred) {
-        setSessionId(preferred.id);
+        setSessionKey(preferred.public_id);
       }
     }).catch(() => undefined);
-  }, [initialSessionId]);
+  }, [initialSessionKey]);
 
   useEffect(() => {
     void syncState();
   }, [syncState]);
 
   useEffect(() => {
-    if (!sessionId) {
+    if (!sessionKey) {
       return;
     }
 
-    const es = new EventSource(`/api/v1/public/sessions/${sessionId}/events`);
+    const es = new EventSource(`/api/v1/public/sessions/${encodeURIComponent(sessionKey)}/events`);
     es.onopen = () => setSseLive(true);
     es.onerror = () => setSseLive(false);
     es.addEventListener('stage', (ev) => {
       try {
         const msg = JSON.parse((ev as MessageEvent).data) as LiveEvent;
+        if (msg.action === 'MC_PIN_ROTATED') {
+          return;
+        }
+
         if (msg.action === 'ROUND_SPINNING') {
           setDisplayMode('SPINNING');
           startSlotLoop();
@@ -127,6 +131,7 @@ export const StageScreenPage: React.FC<StageScreenPageProps> = ({ initialSession
           const winner = msg.payload as RoundDto;
           stopSlotLoop();
           setDisplayedWinner(winner);
+          modeRef.current = 'WINNER';
           setDisplayMode('WINNER');
           void syncState();
           return;
@@ -149,7 +154,7 @@ export const StageScreenPage: React.FC<StageScreenPageProps> = ({ initialSession
       window.clearInterval(fallback);
       setSseLive(false);
     };
-  }, [sessionId, startSlotLoop, stopSlotLoop, syncState]);
+  }, [sessionKey, startSlotLoop, stopSlotLoop, syncState]);
 
   useEffect(() => {
     return () => {
@@ -169,49 +174,38 @@ export const StageScreenPage: React.FC<StageScreenPageProps> = ({ initialSession
 
   const round = state?.active_round ?? null;
   const winnersReversed = [...(state?.winners ?? [])].reverse();
+  const publicId = state?.session.public_id ?? sessionKey;
+  const lookupUrl = publicId ? `${window.location.origin}/lookup/${publicId}` : '';
 
   return (
     <div className="ld-stage">
       {/* Top header */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 24 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
-          <div
-            style={{
-              width: 48,
-              height: 48,
-              borderRadius: 12,
-              border: '1px solid rgba(245, 214, 138, 0.65)',
-              display: 'grid',
-              placeItems: 'center',
-              color: '#f5d68a',
-              fontSize: 24,
-              fontWeight: 800,
-              background: 'rgba(192, 30, 38, 0.65)',
-            }}
-          >
+      <div className="ld-stage-header">
+        <div className="ld-stage-title-wrap">
+          <div className="ld-stage-mark">
             福
           </div>
-          <div>
-            <div style={{ fontSize: 12, letterSpacing: '0.2em', textTransform: 'uppercase', color: 'rgba(245, 214, 138, 0.9)' }}>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div className="ld-stage-eyebrow">
               {state?.session.branch_name
                 ? `Quay số tất niên · 歲末尾牙抽獎 · ${state.session.branch_name}`
                 : 'Quay số tất niên · 歲末尾牙抽獎'}
             </div>
-            <h1 className="ld-stage-gold" style={{ margin: 0, fontSize: 'clamp(24px, 3vw, 40px)', fontWeight: 800, lineHeight: 1.15 }}>
+            <h1 className="ld-stage-gold ld-stage-heading">
               {state?.session.name ?? 'CHÀO MỪNG XUÂN MỚI · 歡慶新春'}
             </h1>
           </div>
-          {!initialSessionId && sessions.length > 1 && (
+          {!initialSessionKey && sessions.length > 1 && (
             <Select
-              value={sessionId ?? undefined}
-              onChange={(v) => setSessionId(v)}
-              style={{ minWidth: 180, maxWidth: '100%' }}
-              options={sessions.map((s) => ({ value: s.id, label: `${s.name} (${s.branch_name})` }))}
+              value={sessionKey ?? undefined}
+              onChange={(v) => setSessionKey(v)}
+              style={{ minWidth: 180, maxWidth: 260, flexShrink: 0 }}
+              options={sessions.map((s) => ({ value: s.public_id, label: `${s.name} (${s.branch_name})` }))}
             />
           )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
           <span
             style={{
               fontSize: 12,
@@ -256,77 +250,50 @@ export const StageScreenPage: React.FC<StageScreenPageProps> = ({ initialSession
                 )}
               </div>
             ) : displayMode === 'SPINNING' ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                <div style={{ fontSize: 14, letterSpacing: '0.24em', textTransform: 'uppercase', color: '#f5d68a' }}>
+              <div className="ld-stage-spin">
+                <div className="ld-spin-round">
                   Đang quay lượt #{round?.round_no} · 第 {round?.round_no} 輪抽獎中
                 </div>
-                <div className="ld-mono ld-stage-gold" style={{ fontSize: 'clamp(44px, 6vw, 76px)', fontWeight: 900, letterSpacing: 4, minHeight: '1.15em' }}>
+                <div className="ld-mono ld-stage-gold ld-spin-code">
                   {slotPreview?.employee_code ?? '--------'}
                 </div>
-                <div style={{ fontSize: 'clamp(30px, 4vw, 52px)', fontWeight: 700, color: '#fff', minHeight: '1.2em' }}>
-                  {slotPreview?.full_name ?? '...'}
+                <div className="ld-spin-name">
+                  {slotPreview?.full_name || '\u00A0'}
                 </div>
-                <div style={{ fontSize: 'clamp(20px, 2.8vw, 34px)', color: 'rgba(255, 248, 237, 0.9)', minHeight: '1.2em' }}>
-                  {slotPreview?.chinese_name ?? ''}
+                <div className="ld-spin-cn">
+                  {slotPreview?.chinese_name || '\u00A0'}
                 </div>
-                <div style={{ fontSize: 'clamp(16px, 2vw, 24px)', color: 'rgba(245, 214, 138, 0.92)' }}>
-                  {slotPreview?.department_name ?? ''}
+                <div className="ld-spin-dept">
+                  {slotPreview?.department_name || '\u00A0'}
                 </div>
               </div>
             ) : displayMode === 'WINNER' && displayedWinner ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 20, alignItems: 'center', width: '100%' }}>
-                <div style={{ fontSize: 'clamp(16px, 2vw, 26px)', letterSpacing: '0.18em', textTransform: 'uppercase', color: '#f5d68a', fontWeight: 700 }}>
+              <div className="ld-stage-winner-body">
+                <div className="ld-winner-heading">
                   CHÚC MỪNG LƯỢT #{displayedWinner.round_no} · 恭喜第 {displayedWinner.round_no} 輪中獎
                 </div>
-                <div
-                  style={{
-                    border: '1px solid rgba(245, 214, 138, 0.78)',
-                    background: 'rgba(245, 214, 138, 0.18)',
-                    borderRadius: 18,
-                    padding: '10px 30px',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 14,
-                  }}
-                >
-                  <span style={{ fontSize: 'clamp(14px, 1.6vw, 20px)', textTransform: 'uppercase', color: 'rgba(255, 248, 237, 0.92)' }}>
+                <div className="ld-winner-ticket-pill">
+                  <span className="ld-winner-ticket-label">
                     Mã phiếu / 抽獎號碼
                   </span>
-                  <span className="ld-mono ld-stage-gold" style={{ fontSize: 'clamp(34px, 4.2vw, 56px)', fontWeight: 900, lineHeight: 1 }}>
+                  <span className="ld-mono ld-stage-gold ld-winner-ticket-no">
                     #{displayedWinner.winning_ticket_no}
                   </span>
                 </div>
-                <div
-                  className="ld-stage-gold ld-winner-name-burst"
-                  style={{ fontSize: 'clamp(46px, 7vw, 96px)', fontWeight: 900, lineHeight: 1.08 }}
-                >
+                <div className="ld-stage-gold ld-winner-name ld-winner-name-burst">
                   {displayedWinner.winner_full_name || displayedWinner.winner_employee_code}
                 </div>
                 {displayedWinner.winner_chinese_name && (
-                  <div style={{ fontSize: 'clamp(32px, 4.8vw, 64px)', fontWeight: 700, color: '#fff8ed', lineHeight: 1.15 }}>
+                  <div className="ld-winner-cn">
                     {displayedWinner.winner_chinese_name}
                   </div>
                 )}
                 {displayedWinner.winner_is_business_trip && (
-                  <div
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 10,
-                      padding: '6px 22px',
-                      borderRadius: 999,
-                      border: '1px solid rgba(125, 211, 252, 0.85)',
-                      background: 'rgba(14, 116, 144, 0.55)',
-                      color: '#e0f2fe',
-                      fontSize: 'clamp(16px, 2vw, 26px)',
-                      fontWeight: 800,
-                      letterSpacing: '0.1em',
-                    }}
-                  >
+                  <div className="ld-winner-bt-pill">
                     ĐANG CÔNG TÁC · 出差中
                   </div>
                 )}
-                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: '10px 32px', fontSize: 'clamp(18px, 2.6vw, 32px)', color: 'rgba(255, 248, 237, 0.94)', marginTop: 8 }}>
+                <div className="ld-winner-meta">
                   <span>MSNV / 工號: <b className="ld-mono" style={{ color: '#fff' }}>{displayedWinner.winner_employee_code}</b></span>
                   <span>Tên bộ phận / 部門名稱: <b style={{ color: '#fff' }}>{displayedWinner.winner_department_name || '—'}</b></span>
                 </div>
@@ -364,16 +331,16 @@ export const StageScreenPage: React.FC<StageScreenPageProps> = ({ initialSession
           {state && (
             <div className="ld-stage-metrics">
               <div className="ld-stage-metric">
-                <div style={{ fontSize: 12, color: 'rgba(255, 248, 237, 0.78)' }}>Số lượt quay còn lại · 剩餘抽獎次數</div>
-                <div style={{ fontSize: 'clamp(18px, 4.5vw, 26px)', fontWeight: 700, color: '#fff' }}>{state.remaining_participants}</div>
+                <div className="ld-stage-metric-label">Số lượt quay còn lại · 剩餘抽獎次數</div>
+                <div className="ld-stage-metric-val" style={{ color: '#fff' }}>{state.remaining_participants}</div>
               </div>
               <div className="ld-stage-metric">
-                <div style={{ fontSize: 12, color: 'rgba(255, 248, 237, 0.78)' }}>Số phiếu còn lại · 剩餘籤數</div>
-                <div className="ld-stage-gold" style={{ fontSize: 'clamp(18px, 4.5vw, 26px)', fontWeight: 700 }}>{state.remaining_tickets}</div>
+                <div className="ld-stage-metric-label">Số phiếu còn lại · 剩餘籤數</div>
+                <div className="ld-stage-gold ld-stage-metric-val">{state.remaining_tickets}</div>
               </div>
               <div className="ld-stage-metric">
-                <div style={{ fontSize: 12, color: 'rgba(255, 248, 237, 0.78)' }}>Số người đã trúng · 已中獎人數</div>
-                <div style={{ fontSize: 'clamp(18px, 4.5vw, 26px)', fontWeight: 700, color: '#9ef0b5' }}>{state.winners.length}</div>
+                <div className="ld-stage-metric-label">Số người đã trúng · 已中獎人數</div>
+                <div className="ld-stage-metric-val" style={{ color: '#9ef0b5' }}>{state.winners.length}</div>
               </div>
             </div>
           )}
@@ -432,6 +399,28 @@ export const StageScreenPage: React.FC<StageScreenPageProps> = ({ initialSession
               ))
             )}
           </div>
+          {lookupUrl && (
+            <div className="ld-stage-qr-card">
+              <div className="ld-stage-qr-box">
+                <QRCode
+                  value={lookupUrl}
+                  size={108}
+                  bordered={false}
+                  color="#2c1810"
+                  bgColor="#ffffff"
+                  errorLevel="M"
+                  type="svg"
+                />
+              </div>
+              <div className="ld-stage-qr-text">
+                <div className="ld-stage-qr-title">QUÉT QR TRA CỨU</div>
+                <div className="ld-stage-qr-zh">掃碼查詢中獎機率</div>
+                <div className="ld-stage-qr-sub">
+                  Nhập MSNV xem mã phiếu &amp; tỉ lệ · 輸入工號查籤號與機率
+                </div>
+              </div>
+            </div>
+          )}
         </aside>
       </div>
     </div>

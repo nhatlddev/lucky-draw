@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 chrono.workspace = true
+ld-core.workspace = true
 postgres.workspace = true
 r2d2_postgres.workspace = true
 refinery.workspace = true
