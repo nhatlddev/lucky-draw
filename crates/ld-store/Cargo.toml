@@ -1,0 +1,24 @@
+[package]
+name = "ld-store"
+description = "SQLite persistence adapter for standalone Lucky Draw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+postgres.workspace = true
+r2d2_postgres.workspace = true
+refinery.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+serde.workspace = true
+tiberius.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-postgres-rustls.workspace = true
+tokio-util.workspace = true

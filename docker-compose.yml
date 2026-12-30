@@ -1,0 +1,61 @@
+# Lucky Draw — Docker Compose (SQLite default, optional PostgreSQL 16 profile).
+#
+# SQLite (default):
+#   docker compose up -d --build
+#
+# PostgreSQL 16:
+#   LD_POSTGRES_URL=postgresql://ld:ld-change-me@postgres:5432/lucky_draw?sslmode=disable \
+#     docker compose --profile postgres up -d --build
+#
+# Open http://<host>:8899/setup on first run to create the admin account.
+
+services:
+  ld-api:
+    build: .
+    image: lucky-draw:latest
+    container_name: lucky-draw
+    restart: unless-stopped
+    ports:
+      - "${LD_PORT:-8899}:8899"
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: false
+    environment:
+      LD_BIND: "0.0.0.0:8899"
+      LD_CONFIG_PATH: "/app/data/lucky-draw.toml"
+      # Leave both empty to use SQLite (default) or choose DB in /setup.
+      LD_POSTGRES_URL: "${LD_POSTGRES_URL:-}"
+      LD_MSSQL_URL: "${LD_MSSQL_URL:-}"
+      # --- Optional first-run admin bootstrap (set once, then remove) ---
+      # LD_ADMIN_USERNAME: "admin"
+      # LD_ADMIN_PASSWORD: "change-me-strong-password"
+    volumes:
+      - ld-data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8899/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: lucky-draw-postgres
+    restart: unless-stopped
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: ld
+      POSTGRES_PASSWORD: ld-change-me
+      POSTGRES_DB: lucky_draw
+    volumes:
+      - ld-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ld -d lucky_draw"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  ld-data:
+  ld-pgdata:

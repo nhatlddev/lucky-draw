@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  IIS Reverse Proxy template for Lucky Draw (rename to web.config in your IIS site root).
+  Prerequisites:
+    1. Install IIS URL Rewrite Module + Application Request Routing (ARR).
+    2. In IIS Manager -> ARR Cache -> Server Proxy Settings:
+       - Check "Enable proxy"
+       - Set "Response buffer threshold (KB)" = 0 (required for realtime SSE on LED stage screen)
+-->
+<configuration>
+  <system.webServer>
+    <rewrite>
+      <rules>
+        <rule name="LuckyDrawReverseProxy" stopProcessing="true">
+          <match url="(.*)" />
+          <action type="Rewrite" url="http://127.0.0.1:8899/{R:1}" />
+        </rule>
+      </rules>
+    </rewrite>
+    <!-- Disable compression/buffering so SSE (/api/v1/public/sessions/{id}/events) streams in realtime -->
+    <urlCompression doStaticCompression="false" doDynamicCompression="false" />
+    <httpProtocol>
+      <customHeaders>
+        <add name="X-Accel-Buffering" value="no" />
+      </customHeaders>
+    </httpProtocol>
+  </system.webServer>
+</configuration>

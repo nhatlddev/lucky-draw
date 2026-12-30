@@ -1,0 +1,47 @@
+[workspace]
+members = ["crates/ld-core", "crates/ld-store", "crates/ld-api"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+argon2 = "0.5"
+axum = { version = "0.8", features = ["multipart"] }
+calamine = "0.30"
+chrono = "0.4"
+getrandom = "0.3"
+hmac = "0.12"
+postgres = "0.19"
+r2d2_postgres = "0.18"
+refinery = { version = "0.9.2", default-features = false, features = ["rusqlite", "postgres"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rust_xlsxwriter = "0.90"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tiberius = { version = "0.12", default-features = false, features = ["rustls", "tds73"] }
+time = "=0.3.44"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring", "webpki-roots"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+ld-core = { path = "crates/ld-core" }
+ld-store = { path = "crates/ld-store" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true

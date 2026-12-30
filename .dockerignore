@@ -1,0 +1,11 @@
+target
+dist
+data
+web/node_modules
+crates/ld-api/assets/web
+.git
+*.db
+*.db-wal
+*.db-shm
+.env
+*.log
